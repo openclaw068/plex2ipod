@@ -217,6 +217,9 @@ class StubPlex:
     def get_playlist_tracks(self, playlist_id):
         return list(self.tracks)
 
+    def get_audio_formats(self, rating_keys):
+        return {}
+
     # -- media transfer --
     def download_part(self, part_key, dest_path, cancel_check=None,
                       expected_size=0):
@@ -412,6 +415,14 @@ class IPodTestCase(unittest.TestCase):
         app._prechecked_root = None
         app._automount_tried = set()
         app._automounting = False
+        # Saving ticks needs the real tree; these tests have none.
+        app._saved_selection = {}
+        app._restore_pending = {}
+        app._restoring_library = False
+        app._playlists_prechecked = False
+        app._selection_dirty = False
+        app._selection_save_after = None
+        app._schedule_selection_save = lambda *a, **k: None
         for key, value in attrs.items():
             setattr(app, key, value)
         return app

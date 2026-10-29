@@ -1,0 +1,15 @@
+# Plex2iPod: keep iPods from resetting their USB connection mid-transfer.
+#
+# Some iPods, especially ones with flash adapters (iFlash and the like)
+# running Rockbox, reset the link when Linux asks for large chunks at
+# once. The kernel logs "Unaligned partial completion" and I/O errors,
+# the iPod drops off USB, and its FAT file system can come back damaged
+# and read-only. Asking for at most 64 KB at a time avoids it, at little
+# cost to speed.
+#
+# Install:
+#   sudo cp linux/99-plex2ipod-ipod.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload
+# then unplug the iPod and plug it back in.
+
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", ENV{ID_BUS}=="usb", ENV{ID_VENDOR_ID}=="05ac", ENV{ID_MODEL}=="*iPod*", ATTR{queue/max_sectors_kb}="64"

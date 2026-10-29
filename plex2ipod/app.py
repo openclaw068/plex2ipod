@@ -26,13 +26,14 @@ from .platform_io import (IS_WINDOWS, detect_ipod_roots, disk_usage,
 from .plexapi import (PlexClient, plex_account_name, plex_check_pin,
                       plex_create_pin, plex_find_server,
                       plex_list_servers, plex_pick_connection)
+from .selection import SelectionStore
 from .sync import (AUDIO_EXTENSIONS, SyncEngine, find_clutter,
                    group_by_name_and_size, group_by_size, index_device,
                    relocation_source, size_match, tag_key)
 from .theme import THEMES
 from .version import APP_VERSION
-from .widgets import (CapacityBar, GlassCard, StyledButton,
-                      StyledCheckbutton, StyledEntry)
+from .widgets import (CHECKBOX_SIZE, CapacityBar, GlassCard, StyledButton,
+                      StyledCheckbutton, StyledEntry, checkbox_images)
 
 # Leave a little headroom rather than filling the volume to the last byte:
 # FAT32 needs room for directory entries, and the download writes a .part
@@ -44,11 +45,32 @@ class App:
     def __init__(self):
         self.cfg_mgr = ConfigManager()
         self.cfg = self.cfg_mgr.load()
+        # What the user has ticked, saved as they tick; see selection.py.
+        # Kept beside config.json, wherever that is.
+        self._selection_store = SelectionStore(os.path.join(
+            os.path.dirname(self.cfg_mgr.path), "selection.json"))
+        self._saved_selection = self._selection_store.load()
+        # Saved ticks for artists and albums whose rows have not loaded
+        # yet, by (row type, Plex rating key): applied when they load, and
+        # written back unchanged by any save made in the meantime.
+        self._restore_pending = {}
+        # True once the library ticks are the user's own (restored, or
+        # saved this session): the iPod pre-check then only records what
+        # is on the device and no longer ticks it.
+        self._restoring_library = False
+        # Whether the playlist ticks have been matched against an iPod;
+        # see _save_selection.
+        self._playlists_prechecked = False
+        self._selection_dirty = False
+        self._selection_save_after = None
         self.plex = None
         self.sync_engine = None
         self.audio = AudioConverter()
         self._cancel = False
         self._syncing = False
+        # Whether the iPod root was a mount point when the sync started; if
+        # it stops being one, the iPod has gone. See _ipod_ready.
+        self._sync_root_was_mount = False
         self._busy = False
         self._log_history = []
         self._section_id = None
@@ -134,6 +156,7 @@ class App:
         self.t = THEMES[self._current_theme]
 
         self._build_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self._close_window)
         # Start watching for an iPod being plugged in.
         self.root.after(800, self._poll_ipod)
         self.root.after(300, self._auto_connect)
@@ -426,6 +449,13 @@ class App:
             self._maximized = False
 
     def _close_window(self):
+        # A tick made in the last moment is still waiting on the debounce.
+        if self._selection_save_after is not None:
+            try:
+                self.root.after_cancel(self._selection_save_after)
+                self._save_selection()
+            except Exception:
+                pass
         try:
             self.root.destroy()
         except Exception:
@@ -1040,6 +1070,10 @@ class App:
         tree_frame = tk.Frame(lib_frame, bg=self.t["bg_card"])
         tree_frame.pack(fill="both", expand=True)
 
+        # Tree rows show their checkbox as an image: a text glyph is only
+        # as big as the font, which made it fiddly to hit.
+        self._check_images = checkbox_images(self.root, self.t)
+
         style = ttk.Style()
         style.theme_use("default")
         style.configure(
@@ -1049,7 +1083,7 @@ class App:
             fieldbackground=self.t["bg_card"],
             borderwidth=0,
             font=("Segoe UI", 10),
-            rowheight=28,
+            rowheight=CHECKBOX_SIZE + 10,
         )
         style.configure(
             "Custom.Treeview.Heading",
@@ -1441,14 +1475,22 @@ class App:
 
     @staticmethod
     def _restore_tree(tree, nodes, data_map, checked_map, loaded_set=None,
-                      partial_set=None):
-        """Rebuild a Treeview from _capture_tree output, under fresh ids."""
+                      partial_set=None, images=None):
+        """Rebuild a Treeview from _capture_tree output, under fresh ids.
+
+        Checkbox images belong to the old theme, so each row's is picked
+        again from `images` by its ticked and partial state.
+        """
         def insert(parent, node):
             iid = tree.insert(parent, "end", text=node["text"],
                               values=node["values"], open=node["open"])
             if node["info"] is not None:
                 data_map[iid] = node["info"]
                 checked_map[iid] = node["checked"]
+                if images is not None:
+                    state = ("partial" if node.get("partial")
+                             else node["checked"])
+                    tree.item(iid, image=images[state])
             if node["loaded"] and loaded_set is not None:
                 loaded_set.add(iid)
             if node.get("partial") and partial_set is not None:
@@ -1512,11 +1554,12 @@ class App:
 
         self._restore_tree(self._tree, state["library"], self._tree_data,
                            self._tree_checked, self._tree_loaded,
-                           self._tree_partial)
+                           self._tree_partial, self._check_images)
         self._artists_loaded = state["artists_loaded"]
 
         self._restore_tree(self._manage_tree, state["manage"],
-                           self._manage_data, self._manage_checked)
+                           self._manage_data, self._manage_checked,
+                           images=self._check_images)
         self._manage_loaded = state["manage_loaded"]
         self._manage_status_var.set(state["manage_status"])
 
@@ -1861,6 +1904,9 @@ class App:
         self._tree_loaded.clear()
         self._tree_pending_check.clear()
         self._tree_pending_precheck.clear()
+        self._restore_pending = {}
+        self._restoring_library = False
+        self._playlists_prechecked = False
         self._baseline_paths = set()
         self._baseline_playlists = set()
         self._prechecked = False
@@ -1870,6 +1916,7 @@ class App:
         self._maybe_refresh_ipod_index(force=True)
         self._populate_playlists(playlists)
         self._precheck_playlists()
+        self._restore_playlist_selection()
 
         # The artist load normally fires from _select_tab when the user
         # first opens the Library tab. If that tab is *already* the active
@@ -1877,7 +1924,10 @@ class App:
         # would sit empty until the user clicked away and back. Kick it off
         # here instead. _load_artists guards on plex/_section_id and flips
         # _artists_loaded itself, so this can't double-load.
-        if self._active_tab.get() == 1:   # 1 = Library
+        # Saved library ticks are part of what Sync will do, so they load
+        # straight away rather than waiting for the tab to be opened.
+        if (self._active_tab.get() == 1   # 1 = Library
+                or "library" in self._saved_selection):
             self._load_artists()
 
     # ---- playlists tab ----
@@ -1935,12 +1985,15 @@ class App:
         artists = sorted(artists, key=lambda a: sort_key(a["title"]))
         for a in artists:
             iid = self._tree.insert(
-                "", "end", text=f"\u2610 {a['title']}", values=("Artist",),
+                "", "end", text=f" {a['title']}", values=("Artist",),
+                image=self._check_images[False],
             )
             self._tree_checked[iid] = False
             self._tree_data[iid] = {"type": "artist", "data": a}
             self._tree.insert(iid, "end", text="Loading...")
         self._log_msg(f"Loaded {len(artists)} artists.")
+        # Before the pre-check, which needs to know whose ticks these are.
+        self._restore_library_selection()
         self._maybe_precheck()
 
     def _on_tree_open(self, event):
@@ -1964,7 +2017,8 @@ class App:
             year = f" ({a['year']})" if a.get("year") else ""
             iid = self._tree.insert(
                 parent_iid, "end",
-                text=f"\u2610 {a['title']}{year}", values=("Album",),
+                text=f" {a['title']}{year}", values=("Album",),
+                image=self._check_images[False],
             )
             self._tree_checked[iid] = False
             self._tree_data[iid] = {"type": "album", "data": a}
@@ -1976,6 +2030,7 @@ class App:
                 self._set_checked(child, True)
             self._tree_pending_check.discard(parent_iid)
             self._schedule_capacity_update()
+        self._apply_saved_ticks(parent_iid)
         if parent_iid in self._tree_pending_precheck:
             self._tree_pending_precheck.discard(parent_iid)
             self._precheck_albums(parent_iid)
@@ -1998,7 +2053,8 @@ class App:
             mins, secs = divmod(dur_s, 60)
             iid = self._tree.insert(
                 parent_iid, "end",
-                text=f"\u2610 {t['title']}", values=(f"{mins}:{secs:02d}",),
+                text=f" {t['title']}", values=(f"{mins}:{secs:02d}",),
+                image=self._check_images[False],
             )
             self._tree_checked[iid] = False
             self._tree_data[iid] = {"type": "track", "data": t}
@@ -2007,6 +2063,7 @@ class App:
             for child in self._tree.get_children(parent_iid):
                 self._set_checked(child, True)
             self._tree_pending_check.discard(parent_iid)
+        self._apply_saved_ticks(parent_iid)
         if parent_iid in self._tree_pending_precheck:
             self._tree_pending_precheck.discard(parent_iid)
             self._precheck_tracks(parent_iid)
@@ -2016,21 +2073,33 @@ class App:
         item = self._tree.identify_row(event.y)
         if not item or item not in self._tree_checked:
             return
+        # The expand arrow opens the row; it should not tick it as well.
+        if "indicator" in self._tree.identify_element(event.x, event.y):
+            return
+        self._toggle_row(item)
+
+    def _toggle_row(self, item):
         new_state = not self._tree_checked[item]
+        self._forget_saved_ticks(item)
         self._set_checked(item, new_state)
+        # Its album and artist now show, and save, as partly ticked.
+        self._refresh_ancestor_marks(item)
         self._schedule_capacity_update()
+        self._library_changed()
 
-    CHECK_MARKS = {True: "\u2611 ", False: "\u2610 ", "partial": "\u2612 "}
-
-    def _set_row_mark(self, item, state):
-        """Repaint one row's checkbox glyph. `state` is True, False or
+    def _set_row_mark(self, item, state, tree=None):
+        """Repaint one row's checkbox. `state` is True, False or
         "partial"; partial means some but not all descendants are ticked."""
-        text = self._tree.item(item, "text")
-        for prefix in self.CHECK_MARKS.values():
-            if text.startswith(prefix):
-                text = text[len(prefix):]
-                break
-        self._tree.item(item, text=self.CHECK_MARKS[state] + text)
+        (tree or self._tree).item(item, image=self._check_images[state])
+
+    def _row_mark(self, item, tree=None):
+        """The state a row's checkbox shows: True, False or "partial"."""
+        shown = (tree or self._tree).item(item, "image")
+        shown = shown[0] if shown else ""
+        for state, image in self._check_images.items():
+            if str(image) == str(shown):
+                return state
+        return None
 
     def _refresh_ancestor_marks(self, item):
         """Walk up from a leaf, showing each container as fully ticked,
@@ -2118,14 +2187,215 @@ class App:
                                     f"Failed to load library rows: {e}")
 
     def _lib_select_all(self):
+        self._restore_pending.clear()
         for item in self._tree.get_children():
             self._set_checked(item, True)
         self._schedule_capacity_update()
+        self._library_changed()
 
     def _lib_deselect_all(self):
+        self._restore_pending.clear()
         for item in self._tree.get_children():
             self._set_checked(item, False)
         self._schedule_capacity_update()
+        self._library_changed()
+
+    # ---- saving ticks ----
+
+    def _library_changed(self):
+        self._selection_dirty = True
+        self._schedule_selection_save()
+
+    def _schedule_selection_save(self, delay=300):
+        """Save the ticks shortly, coalescing a burst of clicks into one
+        write."""
+        if self._selection_save_after is None:
+            self._selection_save_after = self.root.after(
+                delay, self._save_selection)
+
+    def _library_snapshot_ready(self):
+        """Whether the tree can be written out as the user's library ticks.
+
+        Before the first save, ticks still arriving from the iPod
+        pre-check would be missing, and a later sync would read their
+        absence as "remove this". So the first save waits for the
+        pre-check to finish against a connected iPod.
+        """
+        if not self._tree.get_children():
+            return False
+        if self._restoring_library:
+            return True
+        return (self._prechecked and self._ipod_index is not None
+                and not self._tree_pending_precheck)
+
+    def _library_snapshot(self):
+        """The library ticks in selection.py's shape."""
+        library = {}
+        for artist in self._tree.get_children():
+            info = self._tree_data.get(artist)
+            key = info and info["data"].get("rating_key")
+            if not key:
+                continue
+            if ("artist", key) in self._restore_pending:
+                library[key] = self._restore_pending[("artist", key)]
+                continue
+            if (self._tree_checked.get(artist)
+                    and artist not in self._tree_partial):
+                library[key] = True
+                continue
+            albums = {}
+            for album in self._tree.get_children(artist):
+                info = self._tree_data.get(album)
+                album_key = info and info["data"].get("rating_key")
+                if not album_key:
+                    continue
+                if ("album", album_key) in self._restore_pending:
+                    albums[album_key] = self._restore_pending[
+                        ("album", album_key)]
+                elif (self._tree_checked.get(album)
+                      and album not in self._tree_partial):
+                    albums[album_key] = True
+                else:
+                    tracks = [
+                        self._tree_data[t]["data"].get("rating_key")
+                        for t in self._tree.get_children(album)
+                        if self._tree_checked.get(t) and t in self._tree_data
+                        and self._tree_data[t]["data"].get("rating_key")]
+                    if tracks:
+                        albums[album_key] = tracks
+            if albums:
+                library[key] = albums
+        return library
+
+    def _save_selection(self):
+        self._selection_save_after = None
+        # Parts that cannot be read back yet keep their saved value. The
+        # first save of each part also waits for the iPod's contents to be
+        # ticked: saved without them, they would read as "remove these".
+        data = dict(self._saved_selection)
+        waiting = False
+        if self._playlist_vars and ("playlists" in self._saved_selection
+                                    or self._playlists_prechecked):
+            data["playlists"] = sorted(
+                pid for pid, (var, _pl) in self._playlist_vars.items()
+                if var.get())
+        elif self._playlist_vars:
+            waiting = True
+        if self._library_snapshot_ready():
+            data["library"] = self._library_snapshot()
+            self._restoring_library = True
+        elif self._tree.get_children():
+            waiting = True
+        if waiting and self._selection_dirty:
+            # Try again once the iPod has been read.
+            self._schedule_selection_save(delay=1000)
+        elif not waiting:
+            self._selection_dirty = False
+        if data != self._saved_selection:
+            if self._selection_store.save(data):
+                self._saved_selection = data
+
+    def _restore_playlist_selection(self):
+        saved = self._saved_selection.get("playlists")
+        if saved is None:
+            return
+        wanted = set(saved)
+        for pid, (var, _pl) in self._playlist_vars.items():
+            want = pid in wanted
+            if var.get() == want:
+                continue
+            if not want:
+                # A restore, not the user un-ticking it: leave its tracks
+                # in the library alone.
+                self._playlist_ticked.discard(pid)
+            var.set(want)
+
+    def _restore_library_selection(self):
+        """Tick the library as it was saved. Artists ticked whole are ticked
+        now; the rest wait for their albums or tracks to load."""
+        self._restore_pending = {}
+        self._restoring_library = False
+        saved = self._saved_selection.get("library")
+        if saved is None:
+            return
+        rows = {info["data"].get("rating_key"): iid
+                for iid, info in self._tree_data.items()
+                if info["type"] == "artist"}
+        if saved and not any(key in rows for key in saved):
+            # Most likely a different Plex server. Ticking nothing here
+            # would read as "remove everything" at the next sync.
+            self._log_msg("Your saved ticks do not match this Plex library, "
+                          "so they were not applied.")
+            return
+        self._restoring_library = True
+        restored = 0
+        for key, entry in saved.items():
+            iid = rows.get(key)
+            if iid is None or not entry:
+                continue          # no longer in Plex
+            restored += 1
+            if entry is True:
+                self._set_checked(iid, True)
+            elif isinstance(entry, dict):
+                self._restore_pending[("artist", key)] = entry
+                if iid in self._tree_loaded:
+                    self._apply_saved_ticks(iid)
+                else:
+                    self._trigger_lazy_load(iid)
+        if restored:
+            self._log_msg(f"Restored your ticks from last time "
+                          f"({restored} artist(s)).")
+        self._schedule_capacity_update()
+
+    def _apply_saved_ticks(self, parent):
+        """An artist or album with saved ticks just got its children."""
+        info = self._tree_data.get(parent)
+        if not info:
+            return
+        entry = self._restore_pending.pop(
+            (info["type"], info["data"].get("rating_key")), None)
+        if entry is None:
+            return
+        if info["type"] == "artist" and isinstance(entry, dict):
+            for album in self._tree.get_children(parent):
+                album_info = self._tree_data.get(album)
+                if not album_info:
+                    continue
+                album_key = album_info["data"].get("rating_key")
+                saved = entry.get(album_key)
+                if saved is True:
+                    self._set_checked(album, True)
+                    self._refresh_ancestor_marks(album)
+                elif isinstance(saved, list) and saved:
+                    self._restore_pending[("album", album_key)] = saved
+                    if album in self._tree_loaded:
+                        self._apply_saved_ticks(album)
+                    else:
+                        self._trigger_lazy_load(album)
+        elif info["type"] == "album" and isinstance(entry, list):
+            wanted = {str(key) for key in entry}
+            last = None
+            for track in self._tree.get_children(parent):
+                track_info = self._tree_data.get(track)
+                if (track_info
+                        and track_info["data"].get("rating_key") in wanted):
+                    self._set_checked(track, True)
+                    last = track
+            if last:
+                self._refresh_ancestor_marks(last)
+        self._schedule_capacity_update()
+
+    def _forget_saved_ticks(self, item):
+        """The user changed this row, so saved ticks for it and anything
+        under it must not land on top of their choice later."""
+        stack = [item]
+        while stack:
+            iid = stack.pop()
+            info = self._tree_data.get(iid)
+            if info:
+                self._restore_pending.pop(
+                    (info["type"], info["data"].get("rating_key")), None)
+            stack.extend(self._tree.get_children(iid))
 
     # ---- Manage iPod tab ----
 
@@ -2248,7 +2518,8 @@ class App:
             group_size = sum(s for _, _, s in playlists)
             group_iid = self._manage_tree.insert(
                 "", "end",
-                text=f"☐ Playlists ({len(playlists)})",
+                text=f" Playlists ({len(playlists)})",
+                image=self._check_images[False],
                 values=(self._human_size(group_size),),
                 open=False,
             )
@@ -2261,7 +2532,8 @@ class App:
             for name, path, size in playlists:
                 iid = self._manage_tree.insert(
                     group_iid, "end",
-                    text=f"☐ {name}",
+                    text=f" {name}",
+                    image=self._check_images[False],
                     values=(self._human_size(size),),
                 )
                 self._manage_checked[iid] = False
@@ -2277,7 +2549,8 @@ class App:
             total_size += artist_size
             artist_iid = self._manage_tree.insert(
                 "", "end",
-                text=f"\u2610 {artist_name}",
+                text=f" {artist_name}",
+                image=self._check_images[False],
                 values=(self._human_size(artist_size),),
                 open=False,
             )
@@ -2289,7 +2562,8 @@ class App:
                 album_size = sum(s for _, _, s in tracks)
                 album_iid = self._manage_tree.insert(
                     artist_iid, "end",
-                    text=f"\u2610 {album_name}",
+                    text=f" {album_name}",
+                    image=self._check_images[False],
                     values=(self._human_size(album_size),),
                     open=False,
                 )
@@ -2300,7 +2574,8 @@ class App:
                 for track_name, track_path, track_size in tracks:
                     track_iid = self._manage_tree.insert(
                         album_iid, "end",
-                        text=f"\u2610 {track_name}",
+                        text=f" {track_name}",
+                        image=self._check_images[False],
                         values=(self._human_size(track_size),),
                     )
                     self._manage_checked[track_iid] = False
@@ -2319,18 +2594,15 @@ class App:
         item = self._manage_tree.identify_row(event.y)
         if not item or item not in self._manage_checked:
             return
+        if "indicator" in self._manage_tree.identify_element(event.x,
+                                                             event.y):
+            return
         new_state = not self._manage_checked[item]
         self._set_manage_checked(item, new_state)
 
     def _set_manage_checked(self, item, state):
         self._manage_checked[item] = state
-        text = self._manage_tree.item(item, "text")
-        for prefix in ("\u2611 ", "\u2610 "):
-            if text.startswith(prefix):
-                text = text[len(prefix):]
-                break
-        new_prefix = "\u2611 " if state else "\u2610 "
-        self._manage_tree.item(item, text=new_prefix + text)
+        self._set_row_mark(item, bool(state), self._manage_tree)
         for child in self._manage_tree.get_children(item):
             if child in self._manage_checked:
                 self._set_manage_checked(child, state)
@@ -3717,7 +3989,8 @@ class App:
             rel = ipod_rel_path(info["data"]).lower()
             if rel in self._ipod_index:
                 self._baseline_paths.add(rel)
-                if rel in self._playlist_removed_paths:
+                if (rel in self._playlist_removed_paths
+                        or self._restoring_library):
                     continue
                 self._tree_checked[child] = True
                 self._tree_partial.discard(child)
@@ -3733,6 +4006,7 @@ class App:
         root = self._ipod_root()
         if not root or not os.path.isdir(root):
             return
+        self._playlists_prechecked = True
         try:
             on_ipod = {name.lower() for name
                        in os.listdir(os.path.join(root, "Playlists"))}
@@ -3742,7 +4016,9 @@ class App:
             filename = sanitize_component(pl["title"]).lower() + ".m3u"
             if filename in on_ipod:
                 self._baseline_playlists.add(pid)
-                var.set(True)
+                # Saved ticks win: un-ticked and saved means "remove it".
+                if "playlists" not in self._saved_selection:
+                    var.set(True)
 
     # ---- iPod capacity ----
 
@@ -4033,6 +4309,8 @@ class App:
                 self._playlist_pending_untick.add(playlist_id)
                 self._ensure_playlist_tracks(playlist_id)
         self._schedule_capacity_update()
+        self._selection_dirty = True
+        self._schedule_selection_save()
 
     def _cascade_playlist_untick(self, playlist_id):
         """Un-tick a just-un-ticked playlist's tracks in the library tab.
@@ -4062,6 +4340,7 @@ class App:
             self._refresh_ancestor_marks(iid)
             unticked += 1
         if unticked:
+            self._library_changed()
             title = self._playlist_vars[playlist_id][1]["title"]
             self._log_msg(
                 f"Un-ticked {unticked} track(s) from \u201c{title}\u201d "
@@ -4242,6 +4521,7 @@ class App:
         self.cfg_mgr.save(self.cfg)
 
         self.sync_engine = SyncEngine(root)
+        self._sync_root_was_mount = os.path.ismount(root)
 
         # Snapshot all selection state on the main thread so the worker
         # can iterate without colliding with late UI callbacks (e.g.
@@ -4443,8 +4723,12 @@ class App:
             if self._cancel:
                 self.root.after(0, self._log_msg, "Sync cancelled by user.")
                 break
+            # An iPod that dropped off pauses the sync here instead of
+            # failing every remaining track.
+            if not self._wait_for_ipod():
+                self.root.after(0, self._log_msg, "Sync cancelled by user.")
+                break
             rel = ipod_rel_path(t)
-            dst = self.sync_engine.dest_path(t)
 
             # Stop before downloading rather than failing every remaining
             # track with a disk-full error. The Plex size is the source
@@ -4467,7 +4751,19 @@ class App:
 
             self.root.after(0, self._log_msg,
                             f"Downloading ({i+1}/{total}): {rel}")
-            ok, err, note = self._fetch_track(t, dst, downsample, staging)
+            while True:
+                # After a pause the iPod may be back at another path.
+                dst = self.sync_engine.dest_path(t)
+                ok, err, note = self._fetch_track(t, dst, downsample, staging)
+                # Failing because the iPod went away says nothing about
+                # the track: wait for the iPod and try it again.
+                if ok or err == "cancelled" or self._ipod_ready():
+                    break
+                if not self._wait_for_ipod():
+                    err = "cancelled"
+                    break
+                self.root.after(0, self._log_msg,
+                                f"Retrying ({i+1}/{total}): {rel}")
             if ok:
                 copied += 1
                 on_ipod.add(key(t))
@@ -4484,6 +4780,13 @@ class App:
             self.root.after(0, self._set_progress, (i + 1) / total * 100)
 
         shutil.rmtree(staging, ignore_errors=True)
+
+        # The .m3u files are worth waiting for too.
+        if playlist_tracks and not self._wait_for_ipod():
+            self.root.after(
+                0, self._log_msg,
+                "Playlists not written: the iPod is not connected.")
+            playlist_tracks = {}
 
         # Write playlists. generate_m3u rewrites each file from scratch, so
         # every entry must point at a track that is really on the device —
@@ -4532,6 +4835,95 @@ class App:
                 f"what actually fits on the device.\n\n"
                 "Free some space from the Manage iPod tab, then sync again "
                 "to continue."))
+
+    # How often a paused sync looks for the iPod again.
+    IPOD_WAIT_POLL_S = 2.0
+
+    def _ipod_ready(self):
+        """Whether the sync can write to the iPod right now."""
+        root = self.sync_engine.ipod_root
+        if not os.path.isdir(root):
+            return False
+        # Once unmounted, a Linux mount point is an empty folder on this
+        # computer; writing there would fill the laptop, not the iPod.
+        if (getattr(self, "_sync_root_was_mount", False)
+                and not os.path.ismount(root)):
+            return False
+        music = self.sync_engine.ipod_music_dir()
+        # Also False on a read-only mount.
+        return os.access(music if os.path.isdir(music) else root, os.W_OK)
+
+    def _wait_for_ipod(self):
+        """Pause the sync until the iPod can be written to again.
+
+        Returns True once it can, False if the user cancels first. While
+        waiting, an iPod that comes back unmounted is mounted again, which
+        is how a USB reset usually leaves it on Linux. One that went
+        read-only is not: Linux does that on finding damage in the file
+        system, and it needs repairing first, which needs it unmounted.
+        After the repair the refresh button mounts it.
+        """
+        if self._ipod_ready():
+            return True
+        root = self.sync_engine.ipod_root
+        read_only = os.path.isdir(root) and (
+            not getattr(self, "_sync_root_was_mount", False)
+            or os.path.ismount(root))
+        if read_only:
+            reason = ("The iPod has become read-only. Linux does this when "
+                      "it finds damage in the iPod's file system, usually "
+                      "after the iPod dropped off USB. Repair it with "
+                      "fsck (see the README), then click the refresh "
+                      "button next to the iPod path.")
+        else:
+            reason = "The iPod disconnected."
+        self.root.after(
+            0, self._log_msg,
+            f"{reason} Sync paused: it will carry on from here as soon as "
+            f"the iPod is back. Cancel stops it.")
+        tried = set()
+        while not self._cancel:
+            # Short sleeps, so Cancel is felt at once.
+            for _ in range(int(self.IPOD_WAIT_POLL_S / 0.25)):
+                if self._cancel:
+                    return False
+                time.sleep(0.25)
+            if self._ipod_ready():
+                self.root.after(0, self._log_msg,
+                                "The iPod is back. Resuming the sync.")
+                return True
+            if not read_only:
+                self._remount_for_sync(tried)
+        return self._ipod_ready()
+
+    def _remount_for_sync(self, tried):
+        """Mount the iPod again if it is back but unmounted, and follow it
+        if it comes back somewhere else. Each partition is tried once per
+        appearance; `tried` carries that across calls."""
+        if IS_WINDOWS:
+            return      # Windows brings the drive letter back by itself
+        parts = ipod_partitions()
+        tried &= {p["device"] for p in parts}
+        for part in parts:
+            path = part["mountpoint"]
+            if not path:
+                if part["device"] in tried:
+                    continue
+                tried.add(part["device"])
+                path, err = mount_partition(part["device"])
+                if not path:
+                    self.root.after(0, self._log_msg,
+                                    f"Could not mount the iPod again "
+                                    f"({err}). Still waiting.")
+                    continue
+                self.root.after(0, self._log_msg,
+                                f"iPod mounted again at {path}.")
+            if os.path.normpath(path) != os.path.normpath(
+                    self.sync_engine.ipod_root):
+                self.sync_engine = SyncEngine(path)
+                self._sync_root_was_mount = os.path.ismount(path)
+                self.root.after(0, self._ipod_root_var.set, path)
+            return
 
     def _relocate_tracks(self, tracks, files, claimed):
         """Move files already on the iPod into place for tracks that would
