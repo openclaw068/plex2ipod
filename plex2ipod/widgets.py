@@ -184,6 +184,92 @@ class StyledButton(tk.Canvas):
         self._draw(self._disabled_bg if self._disabled else self._bg)
 
 
+# Edge of every checkbox, in pixels: the playlist rows and the library
+# and Manage trees. Big enough to hit without aiming.
+CHECKBOX_SIZE = 24
+
+# The tick and the "partly ticked" dash, as polylines on a 20-unit box.
+_CHECK_STROKE = (5, 10, 8.5, 14, 15, 6)
+_DASH_STROKE = (5.5, 10, 14.5, 10)
+
+
+def _hex(rgb):
+    return "#%02x%02x%02x" % tuple(round(c) for c in rgb)
+
+
+def _rgb(color):
+    color = color.lstrip("#")
+    return tuple(int(color[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _segment_distance(px, py, ax, ay, bx, by):
+    dx, dy = bx - ax, by - ay
+    t = ((px - ax) * dx + (py - ay) * dy) / float(dx * dx + dy * dy)
+    t = max(0.0, min(1.0, t))
+    return ((px - ax - t * dx) ** 2 + (py - ay - t * dy) ** 2) ** 0.5
+
+
+def _checkbox_image(master, size, fill, bg, stroke=None):
+    """A rounded checkbox as a PhotoImage, so a Treeview row can show one.
+
+    Tk images have no alpha blending, so the edges are smoothed here by
+    sampling each pixel 4x4 and mixing toward the row background.
+    """
+    ss = 4
+    radius = size / 5.0
+    lo, hi = 1.0, size - 1.0
+    k = size / 20.0
+    width = max(2.0, 2 * k) / 2 + 0.25
+    segments = []
+    if stroke:
+        pts = [v * k for v in stroke]
+        segments = [pts[i:i + 4] for i in range(0, len(pts) - 2, 2)]
+    fill, bg, white = _rgb(fill), _rgb(bg), (255, 255, 255)
+    rows = []
+    for y in range(size):
+        row = []
+        for x in range(size):
+            box = mark = 0
+            for sy in range(ss):
+                for sx in range(ss):
+                    px = x + (sx + 0.5) / ss
+                    py = y + (sy + 0.5) / ss
+                    # distance outside the rounded rectangle
+                    cx = min(max(px, lo + radius), hi - radius)
+                    cy = min(max(py, lo + radius), hi - radius)
+                    if ((px - cx) ** 2 + (py - cy) ** 2 <= radius ** 2
+                            and lo <= px <= hi and lo <= py <= hi):
+                        box += 1
+                        if any(_segment_distance(px, py, *seg) <= width
+                               for seg in segments):
+                            mark += 1
+            n = float(ss * ss)
+            color = [b + (f - b) * box / n for b, f in zip(bg, fill)]
+            color = [c + (w - c) * mark / n for c, w in zip(color, white)]
+            row.append(_hex(color))
+        rows.append("{" + " ".join(row) + "}")
+    image = tk.PhotoImage(master=master, width=size, height=size)
+    image.put(" ".join(rows))
+    return image
+
+
+def checkbox_images(master, theme, size=CHECKBOX_SIZE):
+    """{False: empty, True: ticked, "partial": some children ticked}
+    checkbox images in the theme's colors, drawn on its card color.
+
+    Keep a reference to the dict: Tk forgets an image whose Python object
+    is collected, and the rows using it go blank.
+    """
+    bg = theme["bg_card"]
+    return {
+        False: _checkbox_image(master, size, theme["check_off"], bg),
+        True: _checkbox_image(master, size, theme["check_on"], bg,
+                              _CHECK_STROKE),
+        "partial": _checkbox_image(master, size, theme["check_on"], bg,
+                                   _DASH_STROKE),
+    }
+
+
 class StyledCheckbutton(tk.Frame):
     """A modern checkbox with colored indicator."""
 
@@ -193,7 +279,8 @@ class StyledCheckbutton(tk.Frame):
         self._theme = theme
         self._enabled = True
 
-        self._box = tk.Canvas(self, width=20, height=20, highlightthickness=0,
+        self._box = tk.Canvas(self, width=CHECKBOX_SIZE,
+                              height=CHECKBOX_SIZE, highlightthickness=0,
                               bd=0, bg=theme["bg_card"])
         self._box.pack(side="left", padx=(0, 8))
         self._box.bind("<Button-1>", self._toggle)
@@ -230,23 +317,25 @@ class StyledCheckbutton(tk.Frame):
             fill = t["check_off"]
         else:
             fill = t["check_on"] if checked else t["check_off"]
-        # draw rounded square
-        r = 4
-        self._box.create_arc(1, 1, 1 + 2 * r, 1 + 2 * r, start=90, extent=90,
-                             fill=fill, outline=fill)
-        self._box.create_arc(19 - 2 * r, 1, 19, 1 + 2 * r, start=0, extent=90,
-                             fill=fill, outline=fill)
-        self._box.create_arc(19 - 2 * r, 19 - 2 * r, 19, 19, start=270, extent=90,
-                             fill=fill, outline=fill)
-        self._box.create_arc(1, 19 - 2 * r, 1 + 2 * r, 19, start=180, extent=90,
-                             fill=fill, outline=fill)
-        self._box.create_rectangle(1 + r, 1, 19 - r, 19, fill=fill, outline=fill)
-        self._box.create_rectangle(1, 1 + r, 1 + r, 19 - r, fill=fill, outline=fill)
-        self._box.create_rectangle(19 - r, 1 + r, 19, 19 - r, fill=fill, outline=fill)
-        # checkmark
+        # rounded square, inset a pixel so the edge is not clipped
+        lo, hi, r = 1, CHECKBOX_SIZE - 1, CHECKBOX_SIZE // 5
+        self._box.create_arc(lo, lo, lo + 2 * r, lo + 2 * r, start=90,
+                             extent=90, fill=fill, outline=fill)
+        self._box.create_arc(hi - 2 * r, lo, hi, lo + 2 * r, start=0,
+                             extent=90, fill=fill, outline=fill)
+        self._box.create_arc(hi - 2 * r, hi - 2 * r, hi, hi, start=270,
+                             extent=90, fill=fill, outline=fill)
+        self._box.create_arc(lo, hi - 2 * r, lo + 2 * r, hi, start=180,
+                             extent=90, fill=fill, outline=fill)
+        self._box.create_rectangle(lo + r, lo, hi - r, hi, fill=fill,
+                                   outline=fill)
+        self._box.create_rectangle(lo, lo + r, hi, hi - r, fill=fill,
+                                   outline=fill)
         if checked:
-            self._box.create_line(5, 10, 8, 14, fill="white", width=2)
-            self._box.create_line(8, 14, 15, 5, fill="white", width=2)
+            k = CHECKBOX_SIZE / 20
+            self._box.create_line(*(k * v for v in _CHECK_STROKE),
+                                  fill="white", width=max(2, round(2 * k)),
+                                  capstyle="round", joinstyle="round")
 
     def _on_enter(self, event):
         self.configure(bg=self._theme["bg_card_hover"])

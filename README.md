@@ -18,6 +18,13 @@ tree plus `.m3u` playlists that Rockbox can read.
   for removal; Sync confirms additions and deletions together before touching
   anything. Un-ticking a playlist removes its songs too, except ones another
   ticked playlist uses; re-tick any in the Library tab to keep them
+- **Ticks are saved as you make them**, to `selection.json` beside
+  `config.json`, so a crash, a closed window or a disconnected iPod never
+  costs you a selection. Next time they are put back as you left them.
+  Nothing on the iPod changes until you click Sync
+- **A sync pauses if the iPod drops off** (or goes read-only) and carries on
+  from the same track once it is back, mounting it again on Linux when it
+  returns unmounted. Cancel still stops it
 - **Built for a slow USB link.** Downloads only what's missing, and a song in
   two playlists is fetched once. A track already on the iPod under another
   folder (copied by hand, or moved by a Plex rename) is renamed into place
@@ -129,6 +136,7 @@ plex2ipod/
 ├── platform_io.py   mounting, detecting and ejecting an iPod per OS
 ├── naming.py        Plex metadata → FAT32-safe names and paths
 ├── config.py        reading and writing config.json
+├── selection.py     reading and writing selection.json (your ticks)
 ├── plexapi.py       plex.tv sign-in, server discovery, PlexClient
 ├── audio.py         ffmpeg/ffprobe wrapper for FLAC downsampling
 ├── sync.py          SyncEngine — destination planning and .m3u writing
@@ -164,7 +172,9 @@ and the ffmpeg-dependent ones skip when ffmpeg isn't installed.
 | `test_precheck` | reflecting the device in the checkboxes, and the deletion queue |
 | `test_wheel` | mouse wheel normalization across X11, Windows and macOS |
 | `test_audio` | ffmpeg/ffprobe discovery and platform-correct binary choice |
-| `test_gui` | wheel bindings, styled widgets, connect flow, Manage-tab guards |
+| `test_selection` | `selection.json`: saving, loading, damaged files |
+| `test_pause` | a sync pausing when the iPod drops off, and resuming |
+| `test_gui` | wheel bindings, styled widgets, connect flow, Manage-tab guards, saved ticks |
 
 To check the suite still catches regressions, point it at an older
 checkout of the project:
@@ -186,6 +196,33 @@ E:\
 
 After a large sync, use **Rebuild Rockbox DB**, eject, then on the iPod go to
 *Settings → General Settings → Database → Initialize now*.
+
+### If the iPod keeps dropping off USB (Linux)
+
+Some iPods, particularly ones with flash adapters, reset their USB link when
+Linux reads or writes in large chunks. `journalctl -k` shows `Unaligned
+partial completion`, `I/O error, dev sdX` and the iPod reconnecting. Limit
+the chunk size with the udev rule in `linux/`:
+
+```bash
+sudo cp linux/99-plex2ipod-ipod.rules /etc/udev/rules.d/
+sudo udevadm control --reload
+```
+
+Then unplug the iPod and plug it back in.
+
+After a few drop-offs the iPod's file system may be damaged. Linux then
+switches it to read-only, and a sync pauses with a message saying so.
+Repair it with the iPod unmounted (`/dev/sdX2` is the iPod's partition,
+which `lsblk` shows):
+
+```bash
+udisksctl unmount -b /dev/sdX2
+sudo fsck.vfat -a -w /dev/sdX2
+```
+
+Then click the refresh button next to the iPod path; the paused sync carries
+on.
 
 ## License
 

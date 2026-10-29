@@ -12,6 +12,7 @@ Two things worth knowing if you extend these:
     registers. run_steps() below drives a real mainloop.
 """
 
+import json
 import os
 import unittest
 
@@ -177,7 +178,7 @@ class StyledWidgetTests(unittest.TestCase):
         var.set(False)
         self.root.update()
         unchecked = len(box._box.find_all())
-        self.assertEqual(checked - unchecked, 2)   # two checkmark strokes
+        self.assertEqual(checked - unchecked, 1)   # the checkmark stroke
 
     def test_checkbox_enable_toggle_still_redraws(self):
         var = tk.BooleanVar(value=True)
@@ -364,6 +365,8 @@ class ManageTreeTests(unittest.TestCase):
         self.app._manage_status_var = tk.StringVar()
         self.app._ipod_root_var = tk.StringVar(value="/fake/ipod")
         self.app._human_size = lambda n: "%dB" % n
+        self.app._check_images = self.p2i.widgets.checkbox_images(
+            self.root, self.p2i.theme.THEMES["dark"])
 
         data = [("Artist", "/m/Artist",
                  [("Album", "/m/Artist/Album",
@@ -614,11 +617,12 @@ class ThemeTogglePreservationTests(unittest.TestCase):
             (300, lambda a: state.update(
                 rows=self.artist_rows(),
                 checked=[a._tree_checked[i]
-                         for i in a._tree.get_children()])),
+                         for i in a._tree.get_children()],
+                first_mark=a._row_mark(a._tree.get_children()[0]))),
         ])
         self.assertEqual(len(state["rows"]), len(ARTISTS))
         self.assertTrue(state["checked"][0])
-        self.assertTrue(state["rows"][0].startswith("☑"))
+        self.assertIs(state["first_mark"], True)
 
     def radiohead(self, app):
         """The artist the stub actually has albums for. Rows sort with
@@ -1012,7 +1016,8 @@ PRECHECK_ALBUMS = {
 def _pt(title, album, filename, artist="Radiohead"):
     return {"title": title, "artist": artist, "album": album,
             "duration_ms": 1, "part_key": "/p/%s/%s" % (album, filename),
-            "filename": filename, "container": "flac", "size": 4000}
+            "filename": filename, "container": "flac", "size": 4000,
+            "rating_key": "%s/%s" % (album, filename)}
 
 
 PRECHECK_TRACKS = {
@@ -1108,7 +1113,8 @@ class PrecheckFixture:
         return None
 
     def mark(self, iid):
-        return self.app._tree.item(iid, "text")[0]
+        return {True: "☑", False: "☐",
+                "partial": "☒"}[self.app._row_mark(iid)]
 
 
 @requires_tk
@@ -1130,7 +1136,7 @@ class PrecheckTests(PrecheckFixture, unittest.TestCase):
 
     def test_present_tracks_are_ticked_and_absent_ones_are_not(self):
         album = self.row("Amnesiac", self.row("Radiohead"))
-        marks = {self.app._tree.item(t, "text")[2:]: self.mark(t)
+        marks = {self.app._tree.item(t, "text").strip(): self.mark(t)
                  for t in self.app._tree.get_children(album)}
         self.assertEqual(marks, {"Packt": "☑", "Pyramid": "☐"})
 
@@ -1451,3 +1457,149 @@ class SettingsCardFitTests(RealAppFixture, unittest.TestCase):
         for _ in range(5):
             app.root.update()
         self.assert_fully_visible(app)
+
+
+@requires_tk
+class SavedTicksTests(PrecheckFixture, unittest.TestCase):
+    """Ticks are written to selection.json the moment they change, and a
+    restart puts them back rather than re-reading them off the iPod."""
+
+    def selection_path(self):
+        return os.path.join(self._cfg.dir, "selection.json")
+
+    def saved(self):
+        self.pump(800)          # past the save debounce
+        with open(self.selection_path(), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def restart(self):
+        """Close the app and open it again on the same device."""
+        self.pump(800)
+        destroy_tk(self.app.root)
+        self.app = self.p2i.App()
+        self.app.root.geometry("900x700" + OFFSCREEN)
+        self.app._ipod_root_var.set(self.ipod)
+        self.app.root.update()
+        self.addCleanup(lambda app=self.app: destroy_tk(app.root))
+        self._connect()
+        self.pump()
+
+    def track(self, album, title):
+        return self.row(title, self.row(album, self.row("Radiohead")))
+
+    def queued(self):
+        tracks, playlists = self.app._pending_deletions()
+        return (sorted(os.path.basename(p) for p in tracks),
+                [os.path.basename(p) for p in playlists])
+
+    def test_a_click_is_saved_straight_away(self):
+        self.app._toggle_row(self.track("Kid A", "Everything"))
+        self.assertEqual(self.saved(), {
+            "playlists": ["1"],
+            "library": {"1": {"1": ["Kid A/02 Kid A.flac"],
+                              "2": ["Amnesiac/01 Packt.flac"]}},
+        })
+
+    def test_a_whole_artist_is_saved_as_one_entry(self):
+        self.app._toggle_row(self.row("Portishead"))
+        self.assertIs(self.saved()["library"]["2"], True)
+
+    def test_unticking_a_track_shows_its_album_as_partial(self):
+        self.app._toggle_row(self.track("Kid A", "Everything"))
+        self.assertEqual(self.mark(self.row("Kid A", self.row("Radiohead"))),
+                         "☒")
+
+    def test_ticks_come_back_after_a_restart(self):
+        self.app._toggle_row(self.track("Kid A", "Everything"))
+        self.app._toggle_row(self.row("Portishead"))
+        self.restart()
+        self.assertEqual(self.mark(self.track("Kid A", "Everything")), "☐")
+        self.assertEqual(self.mark(self.track("Kid A", "Kid A")), "☑")
+        self.assertEqual(self.mark(self.track("Amnesiac", "Packt")), "☑")
+        self.assertEqual(self.mark(self.track("Amnesiac", "Pyramid")), "☐")
+        self.assertEqual(self.mark(self.row("Portishead")), "☑")
+        self.assertIn("Roads", [
+            t["title"] for t in self.app._gather_library_tracks()])
+
+    def test_a_saved_untick_beats_what_is_on_the_ipod(self):
+        self.app._toggle_row(self.row("Kid A", self.row("Radiohead")))
+        self.restart()
+        self.assertEqual(self.mark(self.row("Kid A", self.row("Radiohead"))),
+                         "☐")
+        # Still on the device, so the next sync removes it, as it would
+        # have before the restart.
+        self.assertEqual(self.queued()[0],
+                         ["01 Everything.flac", "02 Kid A.flac"])
+
+    def test_a_saved_playlist_untick_beats_the_ipod(self):
+        self.app._playlist_vars["1"][0].set(False)
+        self.restart()
+        self.assertFalse(self.app._playlist_vars["1"][0].get())
+        self.assertEqual(self.queued()[1], ["Workout.m3u"])
+
+    def test_restoring_does_not_unmark_the_playlist_tracks(self):
+        # Putting a saved un-tick back is not the user un-ticking it now,
+        # so it must not cascade into the library a second time.
+        self.app._playlist_vars["1"][0].set(False)
+        self.restart()
+        self.assertEqual(self.mark(self.track("Kid A", "Everything")), "☑")
+
+    def test_ticks_saved_for_another_library_are_ignored(self):
+        with open(self.selection_path(), "w", encoding="utf-8") as fh:
+            json.dump({"library": {"999": True}}, fh)
+        self.restart()
+        # Back to what the iPod holds, not "nothing ticked".
+        self.assertEqual(self.mark(self.track("Kid A", "Everything")), "☑")
+        self.assertEqual(self.queued(), ([], []))
+
+    def test_the_library_loads_without_opening_its_tab(self):
+        self.app._toggle_row(self.row("Portishead"))
+        self.pump(800)
+        destroy_tk(self.app.root)
+        self.app = self.p2i.App()
+        self.app.root.geometry("900x700" + OFFSCREEN)
+        self.app._ipod_root_var.set(self.ipod)
+        self.app.root.update()
+        self.addCleanup(lambda app=self.app: destroy_tk(app.root))
+        self.open_library = False
+        self._connect()
+        self.pump()
+        self.assertIn("Roads", [
+            t["title"] for t in self.app._gather_library_tracks()])
+
+
+@requires_tk
+class SavedTicksBeforeTheIpodTests(PrecheckFixture, unittest.TestCase):
+    """Ticks made before the iPod is plugged in are not saved on their
+    own: saved without what the iPod holds, they would read as "remove
+    everything else" next time."""
+
+    ipod_at_connect = False
+
+    def selection(self):
+        path = os.path.join(self._cfg.dir, "selection.json")
+        if not os.path.exists(path):
+            return {}
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def attach(self):
+        self.app._ipod_root_var.set(self.ipod)
+        self.app._poll_ipod()
+        self.pump(2500)
+
+    def test_nothing_is_saved_without_the_ipod(self):
+        self.app._toggle_row(self.row("Portishead"))
+        self.app._playlist_vars["1"][0].set(False)
+        self.pump(1500)
+        self.assertEqual(self.selection(), {})
+
+    def test_they_are_saved_with_the_ipod_contents_once_it_appears(self):
+        self.app._toggle_row(self.row("Portishead"))
+        self.pump(800)
+        self.attach()
+        saved = self.selection()
+        self.assertEqual(saved["playlists"], ["1"])
+        self.assertIs(saved["library"]["2"], True)
+        self.assertIn("1", saved["library"])          # Radiohead, from the iPod
+
