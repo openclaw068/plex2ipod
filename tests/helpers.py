@@ -418,8 +418,11 @@ class IPodTestCase(unittest.TestCase):
         # Saving ticks needs the real tree; these tests have none.
         app._saved_selection = {}
         app._restore_pending = {}
-        app._restoring_library = False
+        app._saved_removals = set()
         app._playlists_prechecked = False
+        app._prechecked_device = None
+        app._device_mismatch_logged = False
+        app._read_failed_root = None
         app._selection_dirty = False
         app._selection_save_after = None
         app._schedule_selection_save = lambda *a, **k: None

@@ -1461,8 +1461,8 @@ class SettingsCardFitTests(RealAppFixture, unittest.TestCase):
 
 @requires_tk
 class SavedTicksTests(PrecheckFixture, unittest.TestCase):
-    """Ticks are written to selection.json the moment they change, and a
-    restart puts them back rather than re-reading them off the iPod."""
+    """Changes to the ticks are written to selection.json the moment they
+    are made, and a restart applies them on top of what the iPod holds."""
 
     def selection_path(self):
         return os.path.join(self._cfg.dir, "selection.json")
@@ -1471,6 +1471,10 @@ class SavedTicksTests(PrecheckFixture, unittest.TestCase):
         self.pump(800)          # past the save debounce
         with open(self.selection_path(), encoding="utf-8") as fh:
             return json.load(fh)
+
+    def write_saved(self, data):
+        with open(self.selection_path(), "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
 
     def restart(self):
         """Close the app and open it again on the same device."""
@@ -1494,15 +1498,22 @@ class SavedTicksTests(PrecheckFixture, unittest.TestCase):
 
     def test_a_click_is_saved_straight_away(self):
         self.app._toggle_row(self.track("Kid A", "Everything"))
-        self.assertEqual(self.saved(), {
-            "playlists": ["1"],
-            "library": {"1": {"1": ["Kid A/02 Kid A.flac"],
-                              "2": ["Amnesiac/01 Packt.flac"]}},
-        })
+        self.app._toggle_row(self.track("Amnesiac", "Pyramid"))
+        saved = self.saved()
+        self.assertEqual(saved["playlists"], {"add": [], "remove": []})
+        self.assertEqual(saved["library"], {
+            "add": {"1": {"2": True}},       # Amnesiac, now complete
+            "remove": ["Kid A/01 Everything.flac"]})
+
+    def test_only_changes_are_saved(self):
+        # Ticking something already on the iPod is no change at all.
+        self.app._toggle_row(self.track("Kid A", "Everything"))
+        self.app._toggle_row(self.track("Kid A", "Everything"))
+        self.assertEqual(self.saved()["library"], {"add": {}, "remove": []})
 
     def test_a_whole_artist_is_saved_as_one_entry(self):
         self.app._toggle_row(self.row("Portishead"))
-        self.assertIs(self.saved()["library"]["2"], True)
+        self.assertIs(self.saved()["library"]["add"]["2"], True)
 
     def test_unticking_a_track_shows_its_album_as_partial(self):
         self.app._toggle_row(self.track("Kid A", "Everything"))
@@ -1544,9 +1555,95 @@ class SavedTicksTests(PrecheckFixture, unittest.TestCase):
         self.restart()
         self.assertEqual(self.mark(self.track("Kid A", "Everything")), "☑")
 
+    def test_what_is_on_the_ipod_is_ticked_after_a_restart(self):
+        self.app._toggle_row(self.row("Portishead"))
+        self.restart()
+        self.assertEqual(self.mark(self.row("Kid A", self.row("Radiohead"))),
+                         "☑")
+        self.assertEqual(self.mark(self.track("Amnesiac", "Packt")), "☑")
+        self.assertTrue(self.app._playlist_vars["1"][0].get())
+        self.assertEqual(self.queued(), ([], []))
+
+    def test_a_file_from_the_older_version_is_ignored(self):
+        # It held the whole selection: "library": {} meant nothing ticked,
+        # and once saved it hid everything on the iPod at every start.
+        self.write_saved({"playlists": [], "library": {}})
+        self.restart()
+        self.assertEqual(self.mark(self.track("Kid A", "Everything")), "☑")
+        self.assertTrue(self.app._playlist_vars["1"][0].get())
+        self.assertEqual(self.queued(), ([], []))
+
+    def test_changes_for_a_different_ipod_are_not_applied(self):
+        self.write_saved({"version": 2, "ipod": "OTHER-IPOD",
+                          "playlists": {"add": [], "remove": ["1"]},
+                          "library": {"add": {"2": True},
+                                      "remove": ["Kid A/01 Everything.flac"]}})
+        from unittest import mock
+        with mock.patch.object(self.p2i.app, "volume_id",
+                               return_value="THIS-IPOD"):
+            self.restart()
+            self.assertEqual(self.mark(self.track("Kid A", "Everything")),
+                             "☑")
+            self.assertEqual(self.mark(self.row("Portishead")), "☐")
+            self.assertTrue(self.app._playlist_vars["1"][0].get())
+            self.assertEqual(self.queued(), ([], []))
+            # The next save is for this iPod.
+            self.app._toggle_row(self.track("Kid A", "Kid A"))
+            saved = self.saved()
+        self.assertEqual(saved["ipod"], "THIS-IPOD")
+        self.assertEqual(saved["library"],
+                         {"add": {}, "remove": ["Kid A/02 Kid A.flac"]})
+
+    def test_changes_for_this_ipod_are_applied(self):
+        self.write_saved({"version": 2, "ipod": "THIS-IPOD",
+                          "library": {"add": {"2": True},
+                                      "remove": ["Kid A/01 Everything.flac"]}})
+        from unittest import mock
+        with mock.patch.object(self.p2i.app, "volume_id",
+                               return_value="THIS-IPOD"):
+            self.restart()
+            self.assertEqual(self.mark(self.track("Kid A", "Everything")),
+                             "☐")
+            self.assertEqual(self.mark(self.row("Portishead")), "☑")
+            self.assertEqual(self.saved()["ipod"], "THIS-IPOD")
+
+    def test_a_sync_leaves_no_changes_saved(self):
+        from unittest import mock
+        self.app._toggle_row(self.track("Kid A", "Everything"))
+        self.assertEqual(self.saved()["library"]["remove"],
+                         ["Kid A/01 Everything.flac"])
+        with mock.patch.object(self.p2i.app.messagebox, "askyesno",
+                               return_value=True):
+            self.app._on_sync()
+            self.pump(4000)
+        self.assertFalse(self.app._syncing)
+        self.assertEqual(self.saved()["library"], {"add": {}, "remove": []})
+        self.assertEqual(self.queued(), ([], []))
+
+    def test_music_removed_outside_a_sync_is_unticked(self):
+        # Deleted from the Manage tab, say: ticked, it would be copied
+        # straight back by the next sync.
+        os.remove(os.path.join(self.ipod, "Music", "Radiohead", "Kid A",
+                               "01 Everything.flac"))
+        self.app._maybe_refresh_ipod_index(force=True)
+        self.pump(1500)
+        self.assertEqual(self.mark(self.track("Kid A", "Everything")), "☐")
+        self.assertEqual(self.mark(self.track("Kid A", "Kid A")), "☑")
+        self.assertEqual(self.saved()["library"], {"add": {}, "remove": []})
+
+    def test_an_unreadable_ipod_ticks_and_saves_nothing(self):
+        self.app._toggle_row(self.row("Portishead"))
+        before = self.saved()
+        self.app._ipod_read_failed(self.ipod, OSError("I/O error"))
+        self.app._toggle_row(self.track("Kid A", "Everything"))
+        self.pump(800)
+        self.assertEqual(self.saved(), before)
+        self.assertIn("Could not read the iPod", "\n".join(
+            self.app._log_history))
+
     def test_ticks_saved_for_another_library_are_ignored(self):
-        with open(self.selection_path(), "w", encoding="utf-8") as fh:
-            json.dump({"library": {"999": True}}, fh)
+        self.write_saved({"version": 2,
+                          "library": {"add": {"999": True}, "remove": []}})
         self.restart()
         # Back to what the iPod holds, not "nothing ticked".
         self.assertEqual(self.mark(self.track("Kid A", "Everything")), "☑")
@@ -1570,9 +1667,8 @@ class SavedTicksTests(PrecheckFixture, unittest.TestCase):
 
 @requires_tk
 class SavedTicksBeforeTheIpodTests(PrecheckFixture, unittest.TestCase):
-    """Ticks made before the iPod is plugged in are not saved on their
-    own: saved without what the iPod holds, they would read as "remove
-    everything else" next time."""
+    """Ticks made before the iPod is plugged in are saved once it has been
+    read: changes can only be worked out against what it holds."""
 
     ipod_at_connect = False
 
@@ -1599,7 +1695,6 @@ class SavedTicksBeforeTheIpodTests(PrecheckFixture, unittest.TestCase):
         self.pump(800)
         self.attach()
         saved = self.selection()
-        self.assertEqual(saved["playlists"], ["1"])
-        self.assertIs(saved["library"]["2"], True)
-        self.assertIn("1", saved["library"])          # Radiohead, from the iPod
+        self.assertEqual(saved["playlists"], {"add": [], "remove": []})
+        self.assertEqual(saved["library"], {"add": {"2": True}, "remove": []})
 

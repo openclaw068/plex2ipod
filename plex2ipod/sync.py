@@ -119,16 +119,19 @@ def find_clutter(music_root):
 LEFTOVER_SUFFIXES = (".part", ".flac.tmp")
 
 
-def index_device(music_root):
+def index_device(music_root, errors=None):
     """Walk the iPod's music folder once.
 
     Returns (files, leftovers): files maps each non-empty file's lowercased
     path relative to music_root (forward slashes) to (real path, size);
     leftovers lists the real paths of interrupted-transfer sidecars.
+    Folders that cannot be listed are skipped; pass a list as `errors` to
+    collect why.
     """
     files = {}
     leftovers = []
-    for dirpath, _dirs, names in os.walk(music_root):
+    onerror = errors.append if errors is not None else None
+    for dirpath, _dirs, names in os.walk(music_root, onerror=onerror):
         for name in names:
             full = os.path.join(dirpath, name)
             if name.lower().endswith(LEFTOVER_SUFFIXES):

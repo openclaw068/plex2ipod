@@ -144,6 +144,40 @@ def mount_partition(device):
     return (match.group(1) if match else None), None
 
 
+def volume_id(root):
+    """A name for the file system at `root` that stays the same however
+    and wherever it is mounted: the FAT32 volume serial, which only
+    changes when the iPod is reformatted. None when it cannot be found,
+    such as for a folder that is not a mounted device."""
+    if not root:
+        return None
+    if IS_WINDOWS:
+        import ctypes
+        serial = ctypes.c_uint32(0)
+        drive = os.path.splitdrive(os.path.abspath(root))[0] + "\\"
+        try:
+            ok = ctypes.windll.kernel32.GetVolumeInformationW(
+                drive, None, 0, ctypes.byref(serial), None, None, None, 0)
+        except (AttributeError, OSError):
+            return None
+        return f"{serial.value:08X}" if ok else None
+    # udev names a link after each file system's UUID (the serial, for
+    # FAT32); the one pointing at the device behind `root` is ours.
+    by_uuid = "/dev/disk/by-uuid"
+    try:
+        dev = os.stat(root).st_dev
+        names = os.listdir(by_uuid)
+    except OSError:
+        return None
+    for name in names:
+        try:
+            if os.stat(os.path.join(by_uuid, name)).st_rdev == dev:
+                return name
+        except OSError:
+            continue
+    return None
+
+
 def music_folder_name(root):
     """Return the on-disk music folder name on the iPod ('Music' vs
     'music'). Rockbox playlist entries can be case-sensitive, so match the

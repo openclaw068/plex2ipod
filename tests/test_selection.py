@@ -1,4 +1,5 @@
-"""selection.json: what the user ticked, written as they tick."""
+"""selection.json: unsynced changes to the ticks, written as they are
+made."""
 
 import json
 import os
@@ -21,8 +22,11 @@ class SelectionStoreTests(unittest.TestCase):
             fh.write(text)
 
     def test_what_is_saved_comes_back(self):
-        data = {"playlists": ["7"],
-                "library": {"1": True, "2": {"3": True, "4": ["5", "6"]}}}
+        data = {"version": 2, "ipod": "188C-53E3",
+                "playlists": {"add": ["7"], "remove": ["8"]},
+                "library": {"add": {"1": True, "2": {"3": True,
+                                                     "4": ["5", "6"]}},
+                            "remove": ["9"]}}
         self.assertTrue(self.store.save(data))
         self.assertEqual(self.store.load(), data)
 
@@ -30,29 +34,37 @@ class SelectionStoreTests(unittest.TestCase):
         self.assertEqual(self.store.load(), {})
 
     def test_a_damaged_file_is_not_trusted(self):
-        self.write('{"library": {"1": tr')
+        self.write('{"version": 2, "library": {"add": tr')
+        self.assertEqual(self.store.load(), {})
+
+    def test_a_file_from_an_older_version_is_not_read(self):
+        # It held the whole selection, not changes: applied on top of the
+        # iPod, its "library": {} would un-tick everything on it.
+        self.write(json.dumps({"playlists": ["7"], "library": {}}))
         self.assertEqual(self.store.load(), {})
 
     def test_parts_of_the_wrong_shape_are_dropped(self):
-        self.write(json.dumps({"playlists": "7", "library": {"1": True}}))
-        self.assertEqual(self.store.load(), {"library": {"1": True}})
-
-    def test_an_empty_library_is_kept_apart_from_a_missing_one(self):
-        self.store.save({"library": {}})
-        self.assertEqual(self.store.load(), {"library": {}})
+        self.write(json.dumps({"version": 2, "ipod": 5,
+                               "playlists": ["7"],
+                               "library": {"add": [], "remove": "9"}}))
+        self.assertEqual(self.store.load(), {
+            "version": 2, "ipod": None,
+            "library": {"add": {}, "remove": []}})
 
     def test_saving_leaves_no_temp_file(self):
-        self.store.save({"playlists": []})
+        self.store.save({"version": 2})
         self.assertEqual(os.listdir(self.dir), ["selection.json"])
 
     def test_a_failed_save_keeps_the_previous_selection(self):
-        self.store.save({"playlists": ["1"]})
+        first = {"version": 2, "ipod": None,
+                 "playlists": {"add": ["1"], "remove": []}}
+        self.store.save(first)
         os.chmod(self.dir, 0o500)
         self.addCleanup(os.chmod, self.dir, 0o700)
         if os.access(self.dir, os.W_OK):
             self.skipTest("running with permission to write anyway")
-        self.assertFalse(self.store.save({"playlists": ["2"]}))
-        self.assertEqual(self.store.load(), {"playlists": ["1"]})
+        self.assertFalse(self.store.save({"version": 2}))
+        self.assertEqual(self.store.load(), first)
 
 
 if __name__ == "__main__":

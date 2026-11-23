@@ -22,11 +22,11 @@ from .naming import (find_path_collisions, ipod_rel_path,
 from .paths import resource_dirs, staging_root
 from .platform_io import (IS_WINDOWS, detect_ipod_roots, disk_usage,
                           eject_volume, ipod_partitions, list_ipod_roots,
-                          mount_partition, music_folder_name)
+                          mount_partition, music_folder_name, volume_id)
 from .plexapi import (PlexClient, plex_account_name, plex_check_pin,
                       plex_create_pin, plex_find_server,
                       plex_list_servers, plex_pick_connection)
-from .selection import SelectionStore
+from .selection import VERSION as SELECTION_VERSION, SelectionStore
 from .sync import (AUDIO_EXTENSIONS, SyncEngine, find_clutter,
                    group_by_name_and_size, group_by_size, index_device,
                    relocation_source, size_match, tag_key)
@@ -45,22 +45,29 @@ class App:
     def __init__(self):
         self.cfg_mgr = ConfigManager()
         self.cfg = self.cfg_mgr.load()
-        # What the user has ticked, saved as they tick; see selection.py.
-        # Kept beside config.json, wherever that is.
+        # Changes to the ticks not yet synced, saved as they are made and
+        # applied on top of what the iPod holds; see selection.py. Kept
+        # beside config.json, wherever that is.
         self._selection_store = SelectionStore(os.path.join(
             os.path.dirname(self.cfg_mgr.path), "selection.json"))
         self._saved_selection = self._selection_store.load()
-        # Saved ticks for artists and albums whose rows have not loaded
+        # Saved additions for artists and albums whose rows have not loaded
         # yet, by (row type, Plex rating key): applied when they load, and
         # written back unchanged by any save made in the meantime.
         self._restore_pending = {}
-        # True once the library ticks are the user's own (restored, or
-        # saved this session): the iPod pre-check then only records what
-        # is on the device and no longer ticks it.
-        self._restoring_library = False
+        # Rating keys of tracks on the iPod that the saved changes remove:
+        # the pre-check leaves them un-ticked.
+        self._saved_removals = set()
         # Whether the playlist ticks have been matched against an iPod;
         # see _save_selection.
         self._playlists_prechecked = False
+        # The volume id of the iPod the ticks were matched against, which
+        # the saved changes are tied to, and whether a mismatch was logged.
+        self._prechecked_device = None
+        self._device_mismatch_logged = False
+        # The root whose last read failed, so the failure is logged once
+        # while the heartbeat keeps retrying it.
+        self._read_failed_root = None
         self._selection_dirty = False
         self._selection_save_after = None
         self.plex = None
@@ -1905,7 +1912,7 @@ class App:
         self._tree_pending_check.clear()
         self._tree_pending_precheck.clear()
         self._restore_pending = {}
-        self._restoring_library = False
+        self._saved_removals = set()
         self._playlists_prechecked = False
         self._baseline_paths = set()
         self._baseline_playlists = set()
@@ -1916,7 +1923,6 @@ class App:
         self._maybe_refresh_ipod_index(force=True)
         self._populate_playlists(playlists)
         self._precheck_playlists()
-        self._restore_playlist_selection()
 
         # The artist load normally fires from _select_tab when the user
         # first opens the Library tab. If that tab is *already* the active
@@ -1924,10 +1930,10 @@ class App:
         # would sit empty until the user clicked away and back. Kick it off
         # here instead. _load_artists guards on plex/_section_id and flips
         # _artists_loaded itself, so this can't double-load.
-        # Saved library ticks are part of what Sync will do, so they load
+        # Saved additions are part of what Sync will do, so they load
         # straight away rather than waiting for the tab to be opened.
         if (self._active_tab.get() == 1   # 1 = Library
-                or "library" in self._saved_selection):
+                or (self._saved_selection.get("library") or {}).get("add")):
             self._load_artists()
 
     # ---- playlists tab ----
@@ -1992,8 +1998,6 @@ class App:
             self._tree_data[iid] = {"type": "artist", "data": a}
             self._tree.insert(iid, "end", text="Loading...")
         self._log_msg(f"Loaded {len(artists)} artists.")
-        # Before the pre-check, which needs to know whose ticks these are.
-        self._restore_library_selection()
         self._maybe_precheck()
 
     def _on_tree_open(self, event):
@@ -2214,22 +2218,34 @@ class App:
                 delay, self._save_selection)
 
     def _library_snapshot_ready(self):
-        """Whether the tree can be written out as the user's library ticks.
+        """Whether the tree can be compared with the iPod to work out the
+        library changes.
 
-        Before the first save, ticks still arriving from the iPod
-        pre-check would be missing, and a later sync would read their
-        absence as "remove this". So the first save waits for the
-        pre-check to finish against a connected iPod.
+        Until the pre-check has finished against a connected iPod, music
+        on the device can be missing from the tree, and the comparison
+        would be wrong.
         """
         if not self._tree.get_children():
             return False
-        if self._restoring_library:
-            return True
         return (self._prechecked and self._ipod_index is not None
                 and not self._tree_pending_precheck)
 
-    def _library_snapshot(self):
-        """The library ticks in selection.py's shape."""
+    def _all_on_ipod(self, iid):
+        """Whether everything under a row is loaded and already on the iPod,
+        so ticking it adds nothing."""
+        info = self._tree_data.get(iid)
+        if not info:
+            return False
+        if info["type"] == "track":
+            return ipod_rel_path(info["data"]).lower() in self._baseline_paths
+        if iid not in self._tree_loaded:
+            return False
+        children = self._tree.get_children(iid)
+        return bool(children) and all(self._all_on_ipod(c) for c in children)
+
+    def _library_additions(self):
+        """What is ticked in the library and not already on the iPod, in
+        selection.py's shape."""
         library = {}
         for artist in self._tree.get_children():
             info = self._tree_data.get(artist)
@@ -2241,7 +2257,8 @@ class App:
                 continue
             if (self._tree_checked.get(artist)
                     and artist not in self._tree_partial):
-                library[key] = True
+                if not self._all_on_ipod(artist):
+                    library[key] = True
                 continue
             albums = {}
             for album in self._tree.get_children(artist):
@@ -2254,36 +2271,72 @@ class App:
                         ("album", album_key)]
                 elif (self._tree_checked.get(album)
                       and album not in self._tree_partial):
-                    albums[album_key] = True
+                    if not self._all_on_ipod(album):
+                        albums[album_key] = True
                 else:
                     tracks = [
                         self._tree_data[t]["data"].get("rating_key")
                         for t in self._tree.get_children(album)
                         if self._tree_checked.get(t) and t in self._tree_data
-                        and self._tree_data[t]["data"].get("rating_key")]
+                        and self._tree_data[t]["data"].get("rating_key")
+                        and not self._all_on_ipod(t)]
                     if tracks:
                         albums[album_key] = tracks
             if albums:
                 library[key] = albums
         return library
 
+    def _library_removals(self):
+        """Rating keys of tracks on the iPod that are un-ticked."""
+        removed = set()
+        for iid, info in self._tree_data.items():
+            key = info["data"].get("rating_key")
+            if (info["type"] == "track" and key
+                    and not self._tree_checked.get(iid)
+                    and self._all_on_ipod(iid)):
+                removed.add(str(key))
+        return sorted(removed)
+
+    def _saved_changes_apply(self):
+        """Whether the saved changes were made for the iPod now attached.
+        Either id being unknown gives them the benefit of the doubt: they
+        only ever tick, or un-tick what this device holds."""
+        saved = self._saved_selection.get("ipod")
+        return not (saved and self._prechecked_device
+                    and saved != self._prechecked_device)
+
+    def _saved_part(self, name):
+        """One part of the saved changes, or None when there is none for
+        the attached iPod."""
+        if not self._saved_changes_apply():
+            if self._saved_selection and not self._device_mismatch_logged:
+                self._device_mismatch_logged = True
+                self._log_msg("Your unsynced ticks were made for a "
+                              "different iPod, so they were not applied.")
+            return None
+        return self._saved_selection.get(name)
+
     def _save_selection(self):
         self._selection_save_after = None
-        # Parts that cannot be read back yet keep their saved value. The
-        # first save of each part also waits for the iPod's contents to be
-        # ticked: saved without them, they would read as "remove these".
-        data = dict(self._saved_selection)
+        # Each part is written as changes against the iPod, so it waits
+        # until the iPod has been read; until then the saved part stays.
+        base = self._saved_selection if self._saved_changes_apply() else {}
+        data = dict(base)
         waiting = False
-        if self._playlist_vars and ("playlists" in self._saved_selection
-                                    or self._playlists_prechecked):
-            data["playlists"] = sorted(
-                pid for pid, (var, _pl) in self._playlist_vars.items()
-                if var.get())
+        written = False
+        if self._playlist_vars and self._playlists_prechecked:
+            ticked = {pid for pid, (var, _pl) in self._playlist_vars.items()
+                      if var.get()}
+            data["playlists"] = {
+                "add": sorted(ticked - self._baseline_playlists),
+                "remove": sorted(self._baseline_playlists - ticked)}
+            written = True
         elif self._playlist_vars:
             waiting = True
         if self._library_snapshot_ready():
-            data["library"] = self._library_snapshot()
-            self._restoring_library = True
+            data["library"] = {"add": self._library_additions(),
+                               "remove": self._library_removals()}
+            written = True
         elif self._tree.get_children():
             waiting = True
         if waiting and self._selection_dirty:
@@ -2291,43 +2344,30 @@ class App:
             self._schedule_selection_save(delay=1000)
         elif not waiting:
             self._selection_dirty = False
+        if not written:
+            return
+        data["version"] = SELECTION_VERSION
+        data["ipod"] = self._prechecked_device
         if data != self._saved_selection:
             if self._selection_store.save(data):
                 self._saved_selection = data
 
-    def _restore_playlist_selection(self):
-        saved = self._saved_selection.get("playlists")
-        if saved is None:
-            return
-        wanted = set(saved)
-        for pid, (var, _pl) in self._playlist_vars.items():
-            want = pid in wanted
-            if var.get() == want:
-                continue
-            if not want:
-                # A restore, not the user un-ticking it: leave its tracks
-                # in the library alone.
-                self._playlist_ticked.discard(pid)
-            var.set(want)
-
     def _restore_library_selection(self):
-        """Tick the library as it was saved. Artists ticked whole are ticked
-        now; the rest wait for their albums or tracks to load."""
+        """Tick the library additions saved for this iPod. Artists added
+        whole are ticked now; the rest wait for their albums or tracks to
+        load."""
         self._restore_pending = {}
-        self._restoring_library = False
-        saved = self._saved_selection.get("library")
-        if saved is None:
+        saved = (self._saved_part("library") or {}).get("add")
+        if not saved:
             return
         rows = {info["data"].get("rating_key"): iid
                 for iid, info in self._tree_data.items()
                 if info["type"] == "artist"}
-        if saved and not any(key in rows for key in saved):
-            # Most likely a different Plex server. Ticking nothing here
-            # would read as "remove everything" at the next sync.
-            self._log_msg("Your saved ticks do not match this Plex library, "
-                          "so they were not applied.")
+        if not any(key in rows for key in saved):
+            # Most likely a different Plex server.
+            self._log_msg("Your unsynced ticks do not match this Plex "
+                          "library, so they were not applied.")
             return
-        self._restoring_library = True
         restored = 0
         for key, entry in saved.items():
             iid = rows.get(key)
@@ -2343,7 +2383,7 @@ class App:
                 else:
                     self._trigger_lazy_load(iid)
         if restored:
-            self._log_msg(f"Restored your ticks from last time "
+            self._log_msg(f"Restored your unsynced ticks from last time "
                           f"({restored} artist(s)).")
         self._schedule_capacity_update()
 
@@ -3925,6 +3965,9 @@ class App:
                 or not tree.get_children()):
             return
         self._prechecked = True
+        saved = self._saved_part("library") or {}
+        self._saved_removals = set(saved.get("remove") or ())
+        self._restore_library_selection()
         artist_folders = self._ipod_folders(1)
         if not artist_folders:
             self._log_msg("Nothing on the iPod yet — starting with an "
@@ -3990,7 +4033,8 @@ class App:
             if rel in self._ipod_index:
                 self._baseline_paths.add(rel)
                 if (rel in self._playlist_removed_paths
-                        or self._restoring_library):
+                        or str(info["data"].get("rating_key"))
+                        in self._saved_removals):
                     continue
                 self._tree_checked[child] = True
                 self._tree_partial.discard(child)
@@ -4002,23 +4046,33 @@ class App:
         self._schedule_capacity_update()
 
     def _precheck_playlists(self):
-        """Tick playlists whose .m3u is already on the device."""
+        """Tick playlists whose .m3u is already on the device, then apply
+        the unsynced changes saved for it."""
         root = self._ipod_root()
         if not root or not os.path.isdir(root):
             return
+        self._prechecked_device = volume_id(root)
         self._playlists_prechecked = True
         try:
             on_ipod = {name.lower() for name
                        in os.listdir(os.path.join(root, "Playlists"))}
         except OSError:
-            return
+            on_ipod = set()       # none synced yet
+        saved = self._saved_part("playlists") or {}
+        added = set(saved.get("add") or ())
+        removed = set(saved.get("remove") or ())
         for pid, (var, pl) in self._playlist_vars.items():
             filename = sanitize_component(pl["title"]).lower() + ".m3u"
             if filename in on_ipod:
                 self._baseline_playlists.add(pid)
-                # Saved ticks win: un-ticked and saved means "remove it".
-                if "playlists" not in self._saved_selection:
-                    var.set(True)
+                if pid in removed:
+                    # Restoring an un-tick, not the user un-ticking it
+                    # now: leave its tracks in the library alone.
+                    self._playlist_ticked.discard(pid)
+                    var.set(False)
+                    continue
+            if filename in on_ipod or pid in added:
+                var.set(True)
 
     # ---- iPod capacity ----
 
@@ -4259,11 +4313,24 @@ class App:
         directory can disagree on it. Deleting does not: on a
         case-sensitive filesystem the lowercased form names nothing, so
         the real path has to be carried alongside.
+
+        An iPod that cannot be read is not an empty one: taken as empty,
+        nothing on it would be ticked. A missing music folder on a
+        readable iPod is empty.
         """
+        root = os.path.dirname(os.path.normpath(music_root))
+        errors = []
         try:
-            files, _leftovers = index_device(music_root)
-        except OSError:
-            files = {}
+            os.listdir(root)
+            if os.path.isdir(music_root):
+                files, _leftovers = index_device(music_root, errors)
+            else:
+                files = {}
+            if errors:
+                raise errors[0]
+        except OSError as e:
+            self.root.after(0, self._ipod_read_failed, root, e)
+            return
         index = {rel: full for rel, (full, _size) in files.items()}
         sizes = {rel: size for rel, (_full, size) in files.items()}
         # Scheduled first: after() callbacks run in order, so the sizes are
@@ -4276,8 +4343,23 @@ class App:
         self._ipod_by_name_size = group_by_name_and_size(sizes)
         self._ipod_by_size = group_by_size(sizes)
 
+    def _ipod_read_failed(self, root, error):
+        """Leave the ticks and the saved changes as they were, and let the
+        heartbeat try again."""
+        if (self._indexed_root
+                and os.path.normpath(self._indexed_root) == root):
+            self._indexed_root = None
+        self._ipod_index = None
+        self._schedule_capacity_update()
+        if self._read_failed_root != root:
+            self._read_failed_root = root
+            self._log_msg(
+                f"Could not read the iPod ({error}). Nothing was ticked "
+                f"from it; unplug it and plug it back in if this persists.")
+
     def _set_ipod_index(self, index):
         self._ipod_index = index
+        self._read_failed_root = None
         if self._indexed_root != self._prechecked_root:
             # A device appeared since the ticks were last matched against
             # one: plugged in after connecting, mounted late, or picked by
@@ -4288,8 +4370,53 @@ class App:
             self._baseline_playlists = set()
             self._prechecked = False
             self._precheck_playlists()
+        elif self._prechecked:
+            self._follow_device_changes(index)
         self._schedule_capacity_update()
         self._maybe_precheck()
+
+    def _follow_device_changes(self, index):
+        """The same iPod was read again after a sync or a removal changed
+        it. Move the baseline to what it now holds, so what was synced no
+        longer counts as an unsynced change, and un-tick what is gone from
+        it, so music removed outside a sync is not quietly copied back.
+        Anything a sync failed to copy or remove stays a change."""
+        self._saved_removals = set()
+        ticks_changed = False
+        baseline = set()
+        for iid, info in list(self._tree_data.items()):
+            if info["type"] != "track":
+                continue
+            rel = ipod_rel_path(info["data"]).lower()
+            if rel in index:
+                baseline.add(rel)
+            elif rel in self._baseline_paths and self._tree_checked.get(iid):
+                self._set_checked(iid, False)
+                self._refresh_ancestor_marks(iid)
+                ticks_changed = True
+        self._baseline_paths = baseline
+        self._playlist_removed_paths = {
+            rel for rel in self._playlist_removed_paths if rel in index}
+
+        root = self._ipod_root()
+        try:
+            on_ipod = {name.lower() for name
+                       in os.listdir(os.path.join(root, "Playlists"))}
+        except OSError:
+            on_ipod = set()
+        playlists = set()
+        for pid, (var, pl) in self._playlist_vars.items():
+            filename = sanitize_component(pl["title"]).lower() + ".m3u"
+            if filename in on_ipod:
+                playlists.add(pid)
+            elif pid in self._baseline_playlists and var.get():
+                self._playlist_ticked.discard(pid)
+                var.set(False)
+        self._baseline_playlists = playlists
+        if ticks_changed:
+            self._library_changed()
+        self._selection_dirty = True
+        self._schedule_selection_save()
 
     # -- playlist sizes --
 
