@@ -18,10 +18,12 @@ tree plus `.m3u` playlists that Rockbox can read.
   for removal; Sync confirms additions and deletions together before touching
   anything. Un-ticking a playlist removes its songs too, except ones another
   ticked playlist uses; re-tick any in the Library tab to keep them
-- **Ticks are saved as you make them**, to `selection.json` beside
+- **What is on the iPod is always ticked** when you plug it in. Changes you
+  have not synced yet are saved as you make them, to `selection.json` beside
   `config.json`, so a crash, a closed window or a disconnected iPod never
-  costs you a selection. Next time they are put back as you left them.
-  Nothing on the iPod changes until you click Sync
+  costs you them; next time they are applied on top of what the iPod holds.
+  They belong to that iPod, and a finished sync clears them. Nothing on the
+  iPod changes until you click Sync
 - **A sync pauses if the iPod drops off** (or goes read-only) and carries on
   from the same track once it is back, mounting it again on Linux when it
   returns unmounted. Cancel still stops it
@@ -136,7 +138,7 @@ plex2ipod/
 ├── platform_io.py   mounting, detecting and ejecting an iPod per OS
 ├── naming.py        Plex metadata → FAT32-safe names and paths
 ├── config.py        reading and writing config.json
-├── selection.py     reading and writing selection.json (your ticks)
+├── selection.py     reading and writing selection.json (unsynced ticks)
 ├── plexapi.py       plex.tv sign-in, server discovery, PlexClient
 ├── audio.py         ffmpeg/ffprobe wrapper for FLAC downsampling
 ├── sync.py          SyncEngine — destination planning and .m3u writing
@@ -172,7 +174,7 @@ and the ffmpeg-dependent ones skip when ffmpeg isn't installed.
 | `test_precheck` | reflecting the device in the checkboxes, and the deletion queue |
 | `test_wheel` | mouse wheel normalization across X11, Windows and macOS |
 | `test_audio` | ffmpeg/ffprobe discovery and platform-correct binary choice |
-| `test_selection` | `selection.json`: saving, loading, damaged files |
+| `test_selection` | `selection.json`: saving, loading, damaged and older files |
 | `test_pause` | a sync pausing when the iPod drops off, and resuming |
 | `test_gui` | wheel bindings, styled widgets, connect flow, Manage-tab guards, saved ticks |
 

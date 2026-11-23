@@ -148,11 +148,37 @@ class IpodIndexTests(IPodTestCase):
         self.assertEqual(sorted(captured["i"]), ["a/b/good.flac"])
 
     def test_a_missing_music_folder_yields_an_empty_index(self):
+        # A readable iPod nothing has been synced to yet.
         app = self.bare_app()
         captured = {}
         app._set_ipod_index = lambda index: captured.setdefault("i", index)
-        app._ipod_index_worker("/nonexistent/xyzzy")
+        app._ipod_index_worker(os.path.join(self.ipod.path, "NoMusicHere"))
         self.assertEqual(captured["i"], {})
+
+    def test_an_unreadable_ipod_is_not_an_empty_one(self):
+        # Taken as empty, nothing on it would be ticked.
+        app = self.bare_app()
+        captured, failed = {}, []
+        app._set_ipod_index = lambda index: captured.setdefault("i", index)
+        app._ipod_read_failed = lambda root, err: failed.append(root)
+        app._ipod_index_worker("/nonexistent/xyzzy")
+        self.assertNotIn("i", captured)
+        self.assertEqual(failed, ["/nonexistent"])
+
+    def test_a_folder_that_cannot_be_listed_fails_the_read(self):
+        self.ipod.add_track("Radiohead", "Kid A", "01.flac")
+        locked = os.path.join(self.ipod.music_dir, "Radiohead")
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o755)
+        if os.access(locked, os.R_OK):
+            self.skipTest("running with permission to read anyway")
+        app = self.bare_app()
+        captured, failed = {}, []
+        app._set_ipod_index = lambda index: captured.setdefault("i", index)
+        app._ipod_read_failed = lambda root, err: failed.append(root)
+        app._ipod_index_worker(self.ipod.music_dir)
+        self.assertNotIn("i", captured)
+        self.assertEqual(len(failed), 1)
 
 
 class CapacityConfirmTests(IPodTestCase):
