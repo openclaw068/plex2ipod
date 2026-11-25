@@ -396,8 +396,11 @@ class StagingTests(SyncTestCase):
 
         with mock.patch.object(self.p2i.app.tempfile, "mkdtemp", spy):
             self.sync(app)
-        self.assertEqual(len(made), 1)
-        self.assertFalse(os.path.exists(made[0]))
+        # The sync's folder, then one inside it per track.
+        self.assertEqual(len(made), 3)
+        self.assertEqual([os.path.dirname(m) for m in made[1:]],
+                         [made[0], made[0]])
+        self.assertEqual([m for m in made if os.path.exists(m)], [])
 
 
 @unittest.skipUnless(__import__("shutil").which("ffmpeg"), "needs ffmpeg")
@@ -662,7 +665,8 @@ class NoEmptyFoldersTests(SyncTestCase):
 
 class LaptopStorageTests(SyncTestCase):
     """Each song's local copies are gone the moment it is on the iPod, so
-    a long sync never needs more than one song's worth of laptop space."""
+    a long sync never needs more than two songs' worth of laptop space:
+    the one copying and the next, downloading meanwhile."""
 
     def watch_staging(self, app):
         """Record what is left in the staging folder after each track."""
@@ -682,7 +686,8 @@ class LaptopStorageTests(SyncTestCase):
                          audio=_ConvertingAudio())
         left = self.watch_staging(app)
         self.sync(app, downsample=True)
-        self.assertEqual(left, [[], [], []])
+        # Only the next song, fetched while this one copied.
+        self.assertEqual([len(names) for names in left], [1, 1, 0])
         self.assertEqual(len(self.ipod.audio_files()), 3)
 
     def test_nothing_is_left_when_a_copy_fails(self):
@@ -788,3 +793,54 @@ class RenamedCopyTests(SyncTestCase):
         app = self.build([self.track(copy, 5000)])        # no ffprobe
         self.sync(app)
         self.assertEqual(app.plex.downloads, 1)
+
+
+class OverlapTests(SyncTestCase):
+    """The next track downloads while this one copies to the iPod, which
+    is the slow part of a sync."""
+
+    def test_the_next_download_runs_during_the_copy(self):
+        import time
+        app = self.build([make_track(n) for n in range(3)])
+        real_copy = app._copy_to_ipod
+        seen = []
+
+        def copy(src, dest):
+            # The first copy waits to see the second download start.
+            if not seen:
+                deadline = time.monotonic() + 5
+                while app.plex.downloads < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            seen.append(app.plex.downloads)
+            return real_copy(src, dest)
+
+        app._copy_to_ipod = copy
+        self.sync(app)
+        self.assertGreaterEqual(seen[0], 2)
+        self.assertEqual(len(self.ipod.basenames()), 3)
+        self.assertEqual(app.plex.downloads, 3)
+
+    def test_cancel_stops_the_download_running_ahead(self):
+        app = self.build([make_track(n) for n in range(4)], cancel_after=1)
+        self.sync(app)
+        # Track 0 and the one fetched alongside it; nothing after.
+        self.assertLessEqual(app.plex.downloads, 2)
+        self.assertLessEqual(len(self.ipod.basenames()), 1)
+        self.assertEqual(os.listdir(self.staging_root), [])
+
+    def test_a_crash_while_downloading_ahead_fails_only_that_track(self):
+        tracks = [make_track(n) for n in range(3)]
+        app = self.build(tracks)
+        real = app._prepare_track
+
+        def prepare(track, *a, **k):
+            if track is tracks[1]:
+                raise RuntimeError("boom")
+            return real(track, *a, **k)
+
+        app._prepare_track = prepare
+        self.sync(app)
+        self.assertEqual(len(self.ipod.basenames()), 2)
+        failed = [line for line in app.logs if "Failed" in line]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("boom", failed[0])
