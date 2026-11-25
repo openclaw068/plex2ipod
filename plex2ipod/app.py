@@ -1,5 +1,6 @@
 """The Tk application window and all of its behaviour."""
 
+import concurrent.futures
 import os
 import queue
 import shutil
@@ -70,6 +71,9 @@ class App:
         self._read_failed_root = None
         self._selection_dirty = False
         self._selection_save_after = None
+        # Downloads made ahead during a sync, by id() of the track, so the
+        # next track arrives while this one copies; see _do_sync.
+        self._prefetched = {}
         self.plex = None
         self.sync_engine = None
         self.audio = AudioConverter()
@@ -3029,40 +3033,72 @@ class App:
         only the result crosses USB, once. Doing the conversion on the iPod
         instead would write the full-size file, read it back and write the
         converted copy, all over the device's slow link. Both local files
-        are deleted before this returns, so at most one track's worth of
-        laptop storage is ever in use.
+        are deleted before this returns.
+
+        During a sync the download has usually already been made in the
+        background while the previous track was copying; see
+        _prefetch_next. Then only the copy is left to do here.
 
         Returns (ok, error, note) where note describes the conversion
         ("24-bit/96 kHz \u2192 16-bit/48 kHz") or is "" when the file was
         copied as-is. error is "cancelled" when the user cancelled
         mid-download.
         """
-        local = os.path.join(staging, "download")
-        ok, tmp_or_err = self.plex.download_part(
-            track["part_key"], local, cancel_check=lambda: self._cancel,
-            expected_size=track.get("size") or 0)
-        if not ok:
-            return False, tmp_or_err, ""
-        source = tmp_or_err
-        converted = os.path.join(staging, "converted.flac")
+        future = self._prefetched.pop(id(track), None)
+        if future is not None:
+            prepared = future.result()
+        else:
+            prepared = self._prepare_safely(track, downsample, staging,
+                                            dest_path)
+        ok, source, note, folder = prepared
         try:
-            note = ""
-            if downsample and dest_path.lower().endswith(".flac"):
-                info = self.audio.probe(source) or {}
-                if needs_conversion(info):
-                    ok, err = self.audio.downsample(
-                        source, converted,
-                        sample_rate=ipod_sample_rate(info.get("sample_rate")))
-                    if not ok:
-                        return False, f"downsample failed: {err}", ""
-                    source = converted
-                    note = (f"{describe(info)} \u2192 "
-                            f"{describe(converted_info(info))}")
+            if not ok:
+                return False, source, ""
             err = self._copy_to_ipod(source, dest_path)
             return (False, err, "") if err else (True, None, note)
         finally:
-            PlexClient._safe_remove(tmp_or_err)
-            PlexClient._safe_remove(converted)
+            if folder:
+                shutil.rmtree(folder, ignore_errors=True)
+
+    def _prepare_safely(self, *args, **kwargs):
+        """_prepare_track, with anything it raises turned into a failed
+        track rather than an ended sync."""
+        try:
+            return self._prepare_track(*args, **kwargs)
+        except Exception as e:
+            return False, str(e) or type(e).__name__, "", None
+
+    def _prepare_track(self, track, downsample, staging, dest_path=None,
+                       cancel_check=None):
+        """Download a track, and convert it if asked, in a folder of its own
+        under `staging`. Only a FLAC is converted, judged by where it will
+        go on the iPod. Returns (ok, file path or error, note, folder); the
+        caller removes the folder.
+        """
+        folder = tempfile.mkdtemp(prefix="track-", dir=staging)
+        local = os.path.join(folder, "download")
+        ok, source = self.plex.download_part(
+            track["part_key"], local,
+            cancel_check=cancel_check or (lambda: self._cancel),
+            expected_size=track.get("size") or 0)
+        if not ok:
+            return False, source, "", folder
+        if dest_path is None:
+            dest_path = ipod_rel_path(track)
+        if not (downsample and dest_path.lower().endswith(".flac")):
+            return True, source, "", folder
+        info = self.audio.probe(source) or {}
+        if not needs_conversion(info):
+            return True, source, "", folder
+        converted = os.path.join(folder, "converted.flac")
+        ok, err = self.audio.downsample(
+            source, converted,
+            sample_rate=ipod_sample_rate(info.get("sample_rate")))
+        if not ok:
+            return False, f"downsample failed: {err}", "", folder
+        return (True, converted,
+                f"{describe(info)} \u2192 {describe(converted_info(info))}",
+                folder)
 
     @staticmethod
     def _copy_to_ipod(src, dest_path):
@@ -4844,69 +4880,93 @@ class App:
         failed = 0
         filled = False
         # Downloads and conversions happen here, on this computer; see
-        # _fetch_track. Emptied after every track, removed after the loop.
+        # _fetch_track. Each track's files go once it is on the iPod, so
+        # at most two tracks' worth is here at a time.
         staging = self._new_staging()
-        for i, t in enumerate(to_copy):
-            if self._cancel:
-                self.root.after(0, self._log_msg, "Sync cancelled by user.")
-                break
-            # An iPod that dropped off pauses the sync here instead of
-            # failing every remaining track.
-            if not self._wait_for_ipod():
-                self.root.after(0, self._log_msg, "Sync cancelled by user.")
-                break
-            rel = ipod_rel_path(t)
+        # Copying to the iPod is the slow part, so the next track downloads
+        # while this one copies, in one background thread.
+        prefetcher = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        stop_prefetch = threading.Event()
 
-            # Stop before downloading rather than failing every remaining
-            # track with a disk-full error. The Plex size is the source
-            # file's, so a track that will be downsampled is over-counted,
-            # which errs on the safe side; FAT32 needs room for directory
-            # entries too, hence the margin.
-            need = 0
-            try:
-                need = max(int(t.get("size") or 0), 0)
-            except (TypeError, ValueError):
-                need = 0
-            usage = disk_usage(self.sync_engine.ipod_root)
-            if usage and usage[2] < need + FREE_SPACE_MARGIN:
-                filled = True
-                self.root.after(
-                    0, self._log_msg,
-                    f"iPod is full \u2014 stopping here. {total - i} track(s) "
-                    f"were not copied.")
-                break
+        def prefetch(track):
+            self._prefetched[id(track)] = prefetcher.submit(
+                self._prepare_safely, track, downsample, staging,
+                cancel_check=lambda: self._cancel or stop_prefetch.is_set())
 
-            self.root.after(0, self._log_msg,
-                            f"Downloading ({i+1}/{total}): {rel}")
-            while True:
-                # After a pause the iPod may be back at another path.
-                dst = self.sync_engine.dest_path(t)
-                ok, err, note = self._fetch_track(t, dst, downsample, staging)
-                # Failing because the iPod went away says nothing about
-                # the track: wait for the iPod and try it again.
-                if ok or err == "cancelled" or self._ipod_ready():
+        try:
+            for i, t in enumerate(to_copy):
+                if self._cancel:
+                    self.root.after(0, self._log_msg,
+                                    "Sync cancelled by user.")
                     break
+                # An iPod that dropped off pauses the sync here instead of
+                # failing every remaining track.
                 if not self._wait_for_ipod():
-                    err = "cancelled"
+                    self.root.after(0, self._log_msg,
+                                    "Sync cancelled by user.")
                     break
+                rel = ipod_rel_path(t)
+
+                # Stop before copying rather than failing every remaining
+                # track with a disk-full error. The Plex size is the source
+                # file's, so a track that will be downsampled is
+                # over-counted, which errs on the safe side; FAT32 needs
+                # room for directory entries too, hence the margin.
+                need = 0
+                try:
+                    need = max(int(t.get("size") or 0), 0)
+                except (TypeError, ValueError):
+                    need = 0
+                usage = disk_usage(self.sync_engine.ipod_root)
+                if usage and usage[2] < need + FREE_SPACE_MARGIN:
+                    filled = True
+                    self.root.after(
+                        0, self._log_msg,
+                        f"iPod is full \u2014 stopping here. {total - i} "
+                        f"track(s) were not copied.")
+                    break
+
                 self.root.after(0, self._log_msg,
-                                f"Retrying ({i+1}/{total}): {rel}")
-            if ok:
-                copied += 1
-                on_ipod.add(key(t))
-                if note:
-                    converted += 1
-                    self.root.after(0, self._log_msg, f"  Converted: {note}")
-            elif err == "cancelled":
-                self.root.after(0, self._log_msg, "Sync cancelled by user.")
-                break
-            else:
-                failed += 1
-                self.root.after(0, self._log_msg, f"  Failed: {rel}: {err}")
+                                f"Downloading ({i+1}/{total}): {rel}")
+                if i + 1 < total:
+                    prefetch(to_copy[i + 1])
+                while True:
+                    # After a pause the iPod may be back at another path.
+                    dst = self.sync_engine.dest_path(t)
+                    ok, err, note = self._fetch_track(t, dst, downsample,
+                                                      staging)
+                    # Failing because the iPod went away says nothing about
+                    # the track: wait for the iPod and try it again.
+                    if ok or err == "cancelled" or self._ipod_ready():
+                        break
+                    if not self._wait_for_ipod():
+                        err = "cancelled"
+                        break
+                    self.root.after(0, self._log_msg,
+                                    f"Retrying ({i+1}/{total}): {rel}")
+                if ok:
+                    copied += 1
+                    on_ipod.add(key(t))
+                    if note:
+                        converted += 1
+                        self.root.after(0, self._log_msg,
+                                        f"  Converted: {note}")
+                elif err == "cancelled":
+                    self.root.after(0, self._log_msg,
+                                    "Sync cancelled by user.")
+                    break
+                else:
+                    failed += 1
+                    self.root.after(0, self._log_msg,
+                                    f"  Failed: {rel}: {err}")
 
-            self.root.after(0, self._set_progress, (i + 1) / total * 100)
-
-        shutil.rmtree(staging, ignore_errors=True)
+                self.root.after(0, self._set_progress,
+                                (i + 1) / total * 100)
+        finally:
+            stop_prefetch.set()
+            prefetcher.shutdown(wait=True)
+            self._prefetched.clear()
+            shutil.rmtree(staging, ignore_errors=True)
 
         # The .m3u files are worth waiting for too.
         if playlist_tracks and not self._wait_for_ipod():

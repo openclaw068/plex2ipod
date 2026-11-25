@@ -425,6 +425,7 @@ class IPodTestCase(unittest.TestCase):
         app._read_failed_root = None
         app._selection_dirty = False
         app._selection_save_after = None
+        app._prefetched = {}
         app._schedule_selection_save = lambda *a, **k: None
         for key, value in attrs.items():
             setattr(app, key, value)
