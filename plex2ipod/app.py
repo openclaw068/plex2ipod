@@ -69,6 +69,8 @@ class App:
         # The root whose last read failed, so the failure is logged once
         # while the heartbeat keeps retrying it.
         self._read_failed_root = None
+        # Set by "Reset to iPod" until the fresh read of the iPod lands.
+        self._reset_requested = False
         self._selection_dirty = False
         self._selection_save_after = None
         # Downloads made ahead during a sync, by id() of the track, so the
@@ -1034,7 +1036,14 @@ class App:
             fg=self.t["fg"], width=100, height=28, radius=6,
             font=("Segoe UI", 9),
         )
-        self._pl_desel_btn.pack(side="left")
+        self._pl_desel_btn.pack(side="left", padx=(0, 6))
+        self._pl_reset_btn = StyledButton(
+            pl_btn_row, "Reset to iPod", self.t, command=self._on_reset_ticks,
+            bg=self.t["accent2"], hover_bg=self.t["border_light"],
+            fg=self.t["fg"], width=110, height=28, radius=6,
+            font=("Segoe UI", 9),
+        )
+        self._pl_reset_btn.pack(side="left")
 
         # scrollable playlist list
         self._pl_canvas = tk.Canvas(
@@ -1076,7 +1085,14 @@ class App:
             fg=self.t["fg"], width=100, height=28, radius=6,
             font=("Segoe UI", 9),
         )
-        self._lib_desel_btn.pack(side="left")
+        self._lib_desel_btn.pack(side="left", padx=(0, 6))
+        self._lib_reset_btn = StyledButton(
+            lib_btn_row, "Reset to iPod", self.t, command=self._on_reset_ticks,
+            bg=self.t["accent2"], hover_bg=self.t["border_light"],
+            fg=self.t["fg"], width=110, height=28, radius=6,
+            font=("Segoe UI", 9),
+        )
+        self._lib_reset_btn.pack(side="left")
 
         tree_frame = tk.Frame(lib_frame, bg=self.t["bg_card"])
         tree_frame.pack(fill="both", expand=True)
@@ -2208,6 +2224,54 @@ class App:
         self._schedule_capacity_update()
         self._library_changed()
 
+    # ---- resetting ticks to the iPod ----
+
+    def _on_reset_ticks(self):
+        """Put every tick, in both tabs, back to what the iPod holds now."""
+        if self._syncing or self._busy:
+            messagebox.showwarning(
+                "Operation in progress",
+                "Wait for the current iPod operation to finish first.")
+            return
+        if not self._playlist_vars and not self._tree.get_children():
+            messagebox.showwarning(
+                "Not connected", "Connect to Plex first.")
+            return
+        root = self._ipod_root()
+        if not root or not os.path.isdir(root):
+            messagebox.showwarning(
+                "iPod not found", f"iPod not accessible: {root or '(none)'}")
+            return
+        if not messagebox.askyesno(
+                "Reset to iPod",
+                "Set the ticks in both the Playlists and Library tabs back "
+                "to what is on the iPod?\n\nChanges you have not synced are "
+                "forgotten. Nothing on the iPod changes."):
+            return
+        # The ticks are only cleared once the iPod has been read: cleared
+        # first, a failed read would leave all its music queued for removal.
+        self._reset_requested = True
+        self._log_msg("Reading the iPod to reset the ticks...")
+        self._maybe_refresh_ipod_index(force=True)
+
+    def _forget_ticks(self):
+        """Un-tick everything and drop the unsynced changes. The caller
+        must run the pre-check again, with a new baseline."""
+        self._saved_selection = {}
+        self._restore_pending = {}
+        self._tree_pending_check.clear()
+        self._tree_pending_precheck.clear()
+        # Emptied before the playlists are un-ticked, so that does not
+        # count as the user un-ticking them.
+        self._playlist_ticked = set()
+        self._playlist_pending_untick = set()
+        self._playlist_removed_paths = set()
+        for var, _pl in self._playlist_vars.values():
+            var.set(False)
+        for item in self._tree.get_children():
+            self._set_checked(item, False)
+        self._library_changed()
+
     # ---- saving ticks ----
 
     def _library_changed(self):
@@ -3158,7 +3222,7 @@ class App:
         for attr in ("_downsample_existing_btn", "_verify_repair_btn",
                      "_organize_btn", "_clean_up_btn",
                      "_manage_remove_btn", "_manage_refresh_btn",
-                     "_sync_btn"):
+                     "_sync_btn", "_pl_reset_btn", "_lib_reset_btn"):
             btn = getattr(self, attr, None)
             if btn is not None:
                 btn.set_state(enabled)
@@ -4328,6 +4392,7 @@ class App:
                 self._set_ipod_sizes({})
                 self._indexed_root = None
                 self._schedule_capacity_update()
+            self._reset_requested = False
             return
         if not force and self._indexed_root == root:
             return
@@ -4387,6 +4452,9 @@ class App:
             self._indexed_root = None
         self._ipod_index = None
         self._schedule_capacity_update()
+        if self._reset_requested:
+            self._reset_requested = False
+            self._read_failed_root = None       # log it again
         if self._read_failed_root != root:
             self._read_failed_root = root
             self._log_msg(
@@ -4396,6 +4464,16 @@ class App:
     def _set_ipod_index(self, index):
         self._ipod_index = index
         self._read_failed_root = None
+        if self._reset_requested:
+            self._reset_requested = False
+            if self._syncing or self._busy or not self._indexed_root:
+                self._log_msg("The ticks were not reset: the iPod is busy "
+                              "or gone.")
+            else:
+                self._forget_ticks()
+                # Match against this iPod as if it had just appeared.
+                self._prechecked_root = None
+                self._log_msg("Ticks reset to what is on the iPod.")
         if self._indexed_root != self._prechecked_root:
             # A device appeared since the ticks were last matched against
             # one: plugged in after connecting, mounted late, or picked by
