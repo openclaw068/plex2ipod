@@ -423,6 +423,7 @@ class IPodTestCase(unittest.TestCase):
         app._prechecked_device = None
         app._device_mismatch_logged = False
         app._read_failed_root = None
+        app._reset_requested = False
         app._selection_dirty = False
         app._selection_save_after = None
         app._prefetched = {}

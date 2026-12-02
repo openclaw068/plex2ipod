@@ -23,7 +23,8 @@ tree plus `.m3u` playlists that Rockbox can read.
   `config.json`, so a crash, a closed window or a disconnected iPod never
   costs you them; next time they are applied on top of what the iPod holds.
   They belong to that iPod, and a finished sync clears them. Nothing on the
-  iPod changes until you click Sync
+  iPod changes until you click Sync. **Reset to iPod** (Playlists and Library
+  tabs) drops them all and ticks exactly what is on the iPod
 - **A sync pauses if the iPod drops off** (or goes read-only) and carries on
   from the same track once it is back, mounting it again on Linux when it
   returns unmounted. Cancel still stops it

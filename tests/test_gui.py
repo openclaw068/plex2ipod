@@ -1631,6 +1631,74 @@ class SavedTicksTests(PrecheckFixture, unittest.TestCase):
         self.assertEqual(self.mark(self.track("Kid A", "Kid A")), "☑")
         self.assertEqual(self.saved()["library"], {"add": {}, "remove": []})
 
+    def reset(self, answer=True):
+        from unittest import mock
+        with mock.patch.object(self.p2i.app.messagebox, "askyesno",
+                               return_value=answer):
+            self.app._on_reset_ticks()
+
+    def assert_matches_ipod(self):
+        self.assertEqual(self.mark(self.track("Kid A", "Everything")), "☑")
+        self.assertEqual(self.mark(self.track("Kid A", "Kid A")), "☑")
+        self.assertEqual(self.mark(self.track("Amnesiac", "Packt")), "☑")
+        self.assertEqual(self.mark(self.track("Amnesiac", "Pyramid")), "☐")
+        self.assertEqual(self.mark(self.row("Radiohead")), "☒")
+        self.assertEqual(self.mark(self.row("Portishead")), "☐")
+        self.assertTrue(self.app._playlist_vars["1"][0].get())
+        self.assertEqual(self.queued(), ([], []))
+
+    def make_changes(self):
+        self.app._toggle_row(self.track("Kid A", "Everything"))
+        self.app._toggle_row(self.track("Amnesiac", "Pyramid"))
+        self.app._toggle_row(self.row("Portishead"))
+        self.app._playlist_vars["1"][0].set(False)
+
+    def test_reset_ticks_exactly_what_is_on_the_ipod(self):
+        self.make_changes()
+        self.pump(800)
+        self.reset()
+        self.pump(1500)
+        self.assert_matches_ipod()
+        saved = self.saved()
+        self.assertEqual(saved["library"], {"add": {}, "remove": []})
+        self.assertEqual(saved["playlists"], {"add": [], "remove": []})
+        self.restart()
+        self.assert_matches_ipod()
+
+    def test_reset_beats_changes_still_loading(self):
+        # Portishead's albums and the playlist's tracks are still on their
+        # way when the reset lands.
+        self.make_changes()
+        self.reset()
+        self.pump(2500)
+        self.assert_matches_ipod()
+
+    def test_reset_after_deselect_all(self):
+        self.app._lib_deselect_all()
+        self.app._pl_deselect_all()
+        self.reset()
+        self.pump(1500)
+        self.assert_matches_ipod()
+
+    def test_declining_the_reset_keeps_the_changes(self):
+        self.app._toggle_row(self.track("Kid A", "Everything"))
+        self.reset(answer=False)
+        self.pump(1500)
+        self.assertEqual(self.mark(self.track("Kid A", "Everything")), "☐")
+
+    def test_a_reset_that_cannot_read_the_ipod_changes_nothing(self):
+        from unittest import mock
+        self.app._toggle_row(self.track("Kid A", "Everything"))
+        before = self.saved()
+        with mock.patch.object(self.app, "_ipod_index_worker",
+                               lambda root: None):
+            self.reset()
+        self.app._ipod_read_failed(self.ipod, OSError("I/O error"))
+        self.assertFalse(self.app._reset_requested)
+        self.assertEqual(self.mark(self.track("Kid A", "Everything")), "☐")
+        self.assertEqual(self.mark(self.track("Kid A", "Kid A")), "☑")
+        self.assertEqual(self.saved(), before)
+
     def test_an_unreadable_ipod_ticks_and_saves_nothing(self):
         self.app._toggle_row(self.row("Portishead"))
         before = self.saved()
