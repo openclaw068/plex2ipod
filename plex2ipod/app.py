@@ -71,6 +71,13 @@ class App:
         self._read_failed_root = None
         # Set by "Reset to iPod" until the fresh read of the iPod lands.
         self._reset_requested = False
+        # Library sizes: bytes per ("artist" or "album", rating key), added
+        # up from every track in Plex in the background. The token names
+        # the load in progress, so one from an older connection is dropped.
+        self._plex_sizes = {}
+        self._sizes_token = None
+        # The Library tab's order: (column, reversed).
+        self._tree_sort = ("name", False)
         self._selection_dirty = False
         self._selection_save_after = None
         # Downloads made ahead during a sync, by id() of the track, so the
@@ -1129,13 +1136,18 @@ class App:
         ])
 
         self._tree = ttk.Treeview(
-            tree_frame, columns=("info",), selectmode="none",
+            tree_frame, columns=("info", "size"), selectmode="none",
             show="tree headings", style="Custom.Treeview",
         )
-        self._tree.heading("#0", text="Name", anchor="w")
+        self._tree.heading("#0", anchor="w",
+                           command=lambda: self._on_sort_library("name"))
         self._tree.heading("info", text="Info", anchor="w")
-        self._tree.column("#0", width=420)
-        self._tree.column("info", width=120)
+        self._tree.heading("size", anchor="e",
+                           command=lambda: self._on_sort_library("size"))
+        self._tree.column("#0", width=360)
+        self._tree.column("info", width=90, stretch=False)
+        self._tree.column("size", width=100, stretch=False, anchor="e")
+        self._show_sort_arrow()
 
         tree_sb = ttk.Scrollbar(
             tree_frame, orient="vertical", command=self._tree.yview,
@@ -1923,6 +1935,8 @@ class App:
         self._playlist_pending_untick = set()
         self._playlist_removed_paths = set()
         self._artists_loaded = False
+        self._plex_sizes = {}
+        self._sizes_token = None
         for item in self._tree.get_children():
             self._tree.delete(item)
         self._tree_checked.clear()
@@ -2011,14 +2025,117 @@ class App:
         artists = sorted(artists, key=lambda a: sort_key(a["title"]))
         for a in artists:
             iid = self._tree.insert(
-                "", "end", text=f" {a['title']}", values=("Artist",),
+                "", "end", text=f" {a['title']}",
+                values=("Artist", self._size_text("artist", a)),
                 image=self._check_images[False],
             )
             self._tree_checked[iid] = False
             self._tree_data[iid] = {"type": "artist", "data": a}
             self._tree.insert(iid, "end", text="Loading...")
         self._log_msg(f"Loaded {len(artists)} artists.")
+        self._sort_rows("")
+        self._load_sizes()
         self._maybe_precheck()
+
+    # -- sizes and sorting --
+
+    def _load_sizes(self):
+        """Work out artist and album sizes in the background. Plex gives a
+        size only per track, so this reads the whole track list."""
+        if self._plex_sizes or self._sizes_token or not self.plex:
+            return
+        self._sizes_token = token = object()
+        self._log_msg("Reading artist and album sizes from Plex...")
+        threading.Thread(target=self._sizes_worker,
+                         args=(self.plex, self._section_id, token),
+                         daemon=True).start()
+
+    def _sizes_worker(self, plex, section_id, token):
+        sizes = {}
+        try:
+            for t in plex.get_all_tracks(section_id):
+                for kind in ("artist", "album"):
+                    row = (kind, t.get(kind + "_key"))
+                    sizes[row] = sizes.get(row, 0) + (t.get("size") or 0)
+        except (URLError, HTTPError, ElementTree.ParseError, OSError) as e:
+            self.root.after(0, self._set_sizes, None, token, e)
+            return
+        self.root.after(0, self._set_sizes, sizes, token)
+
+    def _set_sizes(self, sizes, token, error=None):
+        if token is not self._sizes_token:
+            return
+        self._sizes_token = None
+        if sizes is None:
+            self._log_msg(f"Could not read sizes from Plex ({error}). Click "
+                          f"the Size heading to try again.")
+            return
+        self._plex_sizes = sizes
+        for iid, info in self._tree_data.items():
+            if info["type"] != "track":
+                self._tree.set(iid, "size", self._size_text(
+                    info["type"], info["data"]))
+        self._log_msg("Artist and album sizes loaded.")
+        if self._tree_sort[0] == "size":
+            self._sort_library()
+
+    def _row_size(self, kind, data):
+        """Bytes a library row takes up in Plex, or None if not known."""
+        if kind == "track":
+            return data.get("size") or None
+        return self._plex_sizes.get((kind, data.get("rating_key")))
+
+    def _size_text(self, kind, data):
+        size = self._row_size(kind, data)
+        return "" if size is None else self._human_size(size)
+
+    def _on_sort_library(self, column):
+        """A heading was clicked: sort by it, or flip the order if it
+        already is. Sizes start with the biggest."""
+        current, backwards = self._tree_sort
+        self._tree_sort = (column, not backwards if column == current
+                           else column == "size")
+        self._show_sort_arrow()
+        self._sort_library()
+        self._tree.yview_moveto(0)
+        if column == "size" and self._tree.get_children():
+            self._load_sizes()          # unless they are already here
+
+    def _show_sort_arrow(self):
+        column, backwards = self._tree_sort
+        arrow = " \u25bc" if backwards else " \u25b2"
+        for name, cid, text in (("name", "#0", "Name"),
+                                ("size", "size", "Size")):
+            self._tree.heading(
+                cid, text=text + (arrow if name == column else ""))
+
+    def _sort_library(self):
+        self._sort_rows("")
+        for iid in list(self._tree_loaded):
+            self._sort_rows(iid)
+
+    def _sort_rows(self, parent):
+        """Put one row's children in the chosen order. Rows of unknown size
+        go last whichever way sizes are sorted."""
+        rows = [iid for iid in self._tree.get_children(parent)
+                if iid in self._tree_data]
+        if len(rows) < 2:
+            return
+        column, backwards = self._tree_sort
+
+        def name(iid):
+            return sort_key(self._tree_data[iid]["data"]["title"])
+
+        def size(iid):
+            info = self._tree_data[iid]
+            return self._row_size(info["type"], info["data"])
+
+        rows.sort(key=name, reverse=column == "name" and backwards)
+        if column == "size":
+            known = [iid for iid in rows if size(iid) is not None]
+            unknown = [iid for iid in rows if size(iid) is None]
+            rows = sorted(known, key=size, reverse=backwards) + unknown
+        self._tree.set_children(parent, *rows)
 
     def _on_tree_open(self, event):
         item = self._tree.focus()
@@ -2041,13 +2158,15 @@ class App:
             year = f" ({a['year']})" if a.get("year") else ""
             iid = self._tree.insert(
                 parent_iid, "end",
-                text=f" {a['title']}{year}", values=("Album",),
+                text=f" {a['title']}{year}",
+                values=("Album", self._size_text("album", a)),
                 image=self._check_images[False],
             )
             self._tree_checked[iid] = False
             self._tree_data[iid] = {"type": "album", "data": a}
             self._tree.insert(iid, "end", text="Loading...")
         self._tree_loaded.add(parent_iid)
+        self._sort_rows(parent_iid)
         if propagate:
             # check each album, which will trigger their track loads too
             for child in self._tree.get_children(parent_iid):
@@ -2077,12 +2196,14 @@ class App:
             mins, secs = divmod(dur_s, 60)
             iid = self._tree.insert(
                 parent_iid, "end",
-                text=f" {t['title']}", values=(f"{mins}:{secs:02d}",),
+                text=f" {t['title']}",
+                values=(f"{mins}:{secs:02d}", self._size_text("track", t)),
                 image=self._check_images[False],
             )
             self._tree_checked[iid] = False
             self._tree_data[iid] = {"type": "track", "data": t}
         self._tree_loaded.add(parent_iid)
+        self._sort_rows(parent_iid)
         if propagate:
             for child in self._tree.get_children(parent_iid):
                 self._set_checked(child, True)
@@ -4593,7 +4714,7 @@ class App:
         A playlist row only carries a track count, not bytes, so the only
         way to know what it would cost is to ask the server.
         """
-        if (playlist_id in self._playlist_track_cache
+        if (self._playlist_track_cache.get(playlist_id) is not None
                 or playlist_id in self._playlist_fetching
                 or not self.plex):
             return
@@ -4606,8 +4727,8 @@ class App:
             tracks = self.plex.get_playlist_tracks(playlist_id)
         except (URLError, HTTPError, ElementTree.ParseError, OSError) as e:
             self.root.after(0, self._log_msg,
-                            f"Could not size playlist: {e}")
-            tracks = []
+                            f"Could not read a playlist from Plex: {e}")
+            tracks = None       # unknown, which is not the same as empty
         self.root.after(0, self._store_playlist_tracks, playlist_id, tracks)
 
     def _store_playlist_tracks(self, playlist_id, tracks):
@@ -4743,6 +4864,22 @@ class App:
                 "Still loading",
                 "Still reading playlist contents from Plex. Try Sync again "
                 "in a moment.")
+            return
+
+        # The same goes for one whose tracks could not be read.
+        unread = [pid for pid, (var, _pl) in self._playlist_vars.items()
+                  if var.get() and self._playlist_track_cache.get(pid) is None]
+        if unread:
+            for pid in unread:
+                self._ensure_playlist_tracks(pid)
+            names = "\n".join("  " + self._playlist_vars[pid][1]["title"]
+                              for pid in unread)
+            messagebox.showwarning(
+                "Playlist not loaded",
+                "These ticked playlists could not be read from Plex, so "
+                "their songs could not be protected from removal:\n\n"
+                f"{names}\n\nTrying again now. Press Sync again in a moment, "
+                "or un-tick them.")
             return
 
         # The capacity figures are updated on a short debounce, so bring
@@ -4946,6 +5083,16 @@ class App:
         # The .m3u files are built from this set, so a failed, skipped or
         # cancelled track never gets an entry pointing at a missing file.
         on_ipod = {key(t) for t in already_exist}
+
+        # A ticked playlist keeps its songs whatever the Library tab says.
+        # The removals were worked out from the playlists as first loaded;
+        # one that has gained a song since must keep that song too.
+        if deletions:
+            wanted = {os.path.normcase(os.path.normpath(files[k][0]))
+                      for k in all_tracks if k in files}
+            deletions = ([p for p in deletions[0]
+                          if os.path.normcase(os.path.normpath(p))
+                          not in wanted], deletions[1])
 
         # Remove what was un-ticked before downloading, so the space it
         # frees is there for the new tracks. Run the other way round, a

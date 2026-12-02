@@ -443,6 +443,8 @@ class PlexClient:
             "title": el.get("title", ""),
             "artist": el.get("grandparentTitle", ""),
             "album": el.get("parentTitle", ""),
+            "artist_key": el.get("grandparentRatingKey", ""),
+            "album_key": el.get("parentRatingKey", ""),
             "duration_ms": int(el.get("duration", 0)),
             "part_key": part_key,
             "filename": filename,
