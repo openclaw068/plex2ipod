@@ -3,12 +3,20 @@
 Everything here is standard library only, matching the app itself.
 """
 
+import gc
 import importlib
 import os
 import shutil
 import sys
 import tempfile
 import unittest
+
+# Every GUI test makes its own App, and a finished one is freed by the garbage
+# collector. Left automatic, that can run in a later test's worker thread,
+# where Tk stalls it for a second per widget variable or image, so the rows
+# that test waits for never arrive. Collect on the main thread only; see
+# destroy_tk.
+gc.disable()
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -92,6 +100,7 @@ def destroy_tk(root):
         root.destroy()
     except Exception:
         pass
+    gc.collect()
 
 
 requires_ffprobe = unittest.skipUnless(
@@ -213,6 +222,13 @@ class StubPlex:
 
     def get_album_tracks(self, album_key):
         return list(self._album_tracks.get(album_key, []))
+
+    def get_all_tracks(self, section_id, progress_cb=None):
+        return [dict(t, artist_key=artist["rating_key"],
+                     album_key=album["rating_key"])
+                for artist in self._artists
+                for album in self._albums.get(artist["key"], [])
+                for t in self._album_tracks.get(album["key"], [])]
 
     def get_playlist_tracks(self, playlist_id):
         return list(self.tracks)
@@ -424,6 +440,9 @@ class IPodTestCase(unittest.TestCase):
         app._device_mismatch_logged = False
         app._read_failed_root = None
         app._reset_requested = False
+        app._plex_sizes = {}
+        app._sizes_token = None
+        app._tree_sort = ("name", False)
         app._selection_dirty = False
         app._selection_save_after = None
         app._prefetched = {}

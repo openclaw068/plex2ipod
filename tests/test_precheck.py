@@ -334,6 +334,45 @@ class SyncWaitsForPlaylistsTests(IPodTestCase):
         self.assertFalse(app._syncing)
 
 
+    def test_sync_refuses_when_a_ticked_playlist_could_not_be_read(self):
+        from unittest import mock
+
+        class Broken:
+            def get_playlist_tracks(self, pid):
+                raise OSError("timed out")
+
+        app = self.bare_app(plex=Broken())
+        app._playlist_vars = {"1": (_Var(True), {"title": "Workout"})}
+        app._schedule_capacity_update = lambda: None
+        app._recompute_capacity = mock.Mock()
+        app._playlist_tracks_worker("1")
+        self.assertIsNone(app._playlist_track_cache["1"])
+        with mock.patch.object(self.p2i.app.messagebox,
+                               "showwarning") as shown, \
+                mock.patch.object(app, "_ensure_playlist_tracks") as retry:
+            app._on_sync()
+        shown.assert_called_once()
+        retry.assert_called_once_with("1")
+        app._recompute_capacity.assert_not_called()
+        self.assertFalse(app._syncing)
+
+
+class PlaylistsWinTests(IPodTestCase):
+    def test_an_unticked_artist_keeps_its_song_in_a_ticked_playlist(self):
+        app = self.bare_app()
+        names = ("a.flac", "b.flac")
+        app._ipod_index = {
+            f"artist/album/{n}": self.ipod.add_track("Artist", "Album", n)
+            for n in names}
+        app._baseline_paths = set(app._ipod_index)
+        app._playlist_vars = {"1": (_Var(True), {"title": "Workout"})}
+        app._playlist_track_cache = {"1": [make_track(
+            1, artist="Artist", album="Album", filename="a.flac")]}
+        app._gather_library_tracks = lambda: []      # artist un-ticked
+        self.assertEqual([os.path.basename(p)
+                          for p in app._pending_deletions()[0]], ["b.flac"])
+
+
 class _Var:
     """Minimal BooleanVar stand-in."""
 

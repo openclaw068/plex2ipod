@@ -18,6 +18,11 @@ tree plus `.m3u` playlists that Rockbox can read.
   for removal; Sync confirms additions and deletions together before touching
   anything. Un-ticking a playlist removes its songs too, except ones another
   ticked playlist uses; re-tick any in the Library tab to keep them
+- **Sizes in the Library tab** for every artist, album and track. Click the
+  **Size** heading to sort by size, biggest first; click again to flip it, or
+  **Name** to go back. They are the sizes in Plex, before any shrinking
+- **Playlists win.** A ticked playlist's songs are always synced and kept, even
+  if their artist, album or track is un-ticked in the Library tab
 - **What is on the iPod is always ticked** when you plug it in. Changes you
   have not synced yet are saved as you make them, to `selection.json` beside
   `config.json`, so a crash, a closed window or a disconnected iPod never

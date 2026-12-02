@@ -537,11 +537,20 @@ class ThemeTogglePreservationTests(unittest.TestCase):
                 app.root.quit()
                 return
             delay, func = steps[index]
-            func(app)
+            try:
+                func(app)
+            except BaseException as e:
+                # Tk would only print it, and the loop would never end.
+                failed.append(e)
+                app.root.quit()
+                return
             app.root.after(delay, lambda: step(index + 1))
 
+        failed = []
         app.root.after(50, step)
         app.root.mainloop()
+        if failed:
+            raise failed[0]
 
     def connect(self, app):
         app.plex = self.stub
@@ -1457,6 +1466,74 @@ class SettingsCardFitTests(RealAppFixture, unittest.TestCase):
         for _ in range(5):
             app.root.update()
         self.assert_fully_visible(app)
+
+
+@requires_tk
+class LibrarySizeTests(PrecheckFixture, unittest.TestCase):
+    """Radiohead has two albums of two 4000-byte tracks, Portishead one
+    track; one track is made bigger here."""
+
+    def setUp(self):
+        original = PRECHECK_TRACKS["/a/amn"]
+        self.addCleanup(PRECHECK_TRACKS.__setitem__, "/a/amn", original)
+        PRECHECK_TRACKS["/a/amn"] = [original[0],
+                                     dict(original[1], size=9000)]
+        super().setUp()
+
+    def names(self, parent=""):
+        return [self.app._tree.item(i, "text").strip()
+                for i in self.app._tree.get_children(parent)]
+
+    def size(self, iid):
+        return self.app._tree.set(iid, "size")
+
+    def test_every_level_shows_its_size(self):
+        artist = self.row("Radiohead")
+        album = self.row("Amnesiac", artist)
+        self.assertEqual(self.size(artist), "20.5 KB")
+        self.assertEqual(self.size(album), "12.7 KB")
+        self.assertEqual(self.size(self.row("Pyramid", album)), "8.8 KB")
+        # Never opened, still sized.
+        self.assertEqual(self.size(self.row("Portishead")), "3.9 KB")
+
+    def test_sorting_by_size_and_back(self):
+        artist = self.row("Radiohead")
+        album = self.row("Amnesiac", artist)
+        self.assertEqual(self.names(), ["Portishead", "Radiohead"])
+        self.app._on_sort_library("size")
+        self.assertEqual(self.names(), ["Radiohead", "Portishead"])
+        self.assertEqual(self.names(artist), ["Amnesiac", "Kid A"])
+        self.assertEqual(self.names(album), ["Pyramid", "Packt"])
+        self.assertIn("\u25bc", self.app._tree.heading("size", "text"))
+        self.app._on_sort_library("size")
+        self.assertEqual(self.names(), ["Portishead", "Radiohead"])
+        self.assertEqual(self.names(artist), ["Kid A", "Amnesiac"])
+        self.app._on_sort_library("name")
+        self.assertEqual(self.names(artist), ["Amnesiac", "Kid A"])
+        self.assertEqual(self.names(album), ["Packt", "Pyramid"])
+
+    def test_sorting_keeps_the_ticks(self):
+        self.app._on_sort_library("size")
+        album = self.row("Amnesiac", self.row("Radiohead"))
+        self.assertEqual(self.mark(self.row("Packt", album)), "☑")
+        self.assertEqual(self.mark(self.row("Pyramid", album)), "☐")
+        self.assertEqual(self.app._pending_deletions(), ([], []))
+
+    def test_the_order_and_sizes_survive_a_theme_change(self):
+        self.app._on_sort_library("size")
+        self.app._toggle_theme()
+        self.assertEqual(self.names(), ["Radiohead", "Portishead"])
+        self.assertEqual(self.size(self.row("Radiohead")), "20.5 KB")
+        self.assertIn("\u25bc", self.app._tree.heading("size", "text"))
+
+    def test_a_failed_read_is_retried_from_the_heading(self):
+        self.app._plex_sizes = {}
+        self.app._sizes_token = token = object()
+        self.app._set_sizes(None, token, OSError("timed out"))
+        self.assertEqual(self.app._plex_sizes, {})
+        self.app._on_sort_library("size")
+        self.pump(500)
+        self.assertEqual(self.names(), ["Radiohead", "Portishead"])
 
 
 @requires_tk

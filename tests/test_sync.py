@@ -222,6 +222,20 @@ class DownloadBehaviourTests(SyncTestCase):
         self.assertEqual(len(self.ipod.basenames()), 3)
         self.assertIsNone(self.ipod.m3u_entries("Mix"))
 
+    def test_a_song_the_playlist_gained_since_loading_is_not_deleted(self):
+        tracks = [make_track(n) for n in range(3)]
+        self.ipod.add_tracks(tracks)
+        app = self.build(tracks[:2])
+        files, _ = self.p2i.sync.index_device(
+            app.sync_engine.ipod_music_dir())
+        paths = [full for full, _size in files.values()]
+        # Queued while the playlist held none of them; now it holds two.
+        app._do_sync([("1", {"title": "Mix"})], [], False, (paths, []))
+        self.assertEqual(self.ipod.basenames(),
+                         ["00 Track.flac", "01 Track.flac"])
+        self.assertEqual(app.plex.downloads, 0)
+        self.assertEqual(len(self.ipod.m3u_entries("Mix")), 2)
+
     def test_nothing_selected_is_a_no_op(self):
         app = self.build([])
         app._do_sync([], [], False)
