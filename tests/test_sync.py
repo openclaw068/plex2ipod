@@ -236,6 +236,36 @@ class DownloadBehaviourTests(SyncTestCase):
         self.assertEqual(app.plex.downloads, 0)
         self.assertEqual(len(self.ipod.m3u_entries("Mix")), 2)
 
+    def test_a_track_gone_from_the_server_is_not_requested(self):
+        tracks = [make_track(0), make_track(1, missing=True),
+                  make_track(2, missing=True)]
+        self.ipod.add_tracks(tracks[2:])         # copied before it went
+        app = self.build(tracks)
+        self.sync(app)
+        self.assertEqual(app.plex.downloads, 1)
+        self.assertEqual(self.ipod.basenames(),
+                         ["00 Track.flac", "02 Track.flac"])
+        self.assertEqual(len(self.ipod.m3u_entries("Mix")), 2)
+        self.assertTrue(any("Skipping 1 track" in m for m in app.logs))
+        self.assertFalse(any("Failed" in m for m in app.logs))
+
+    def test_a_live_track_beats_a_trashed_one_at_the_same_path(self):
+        for order in (1, -1):
+            pair = [make_track(0), make_track(0, missing=True)][::order]
+            app = self.build(pair)
+            self.sync(app)
+            self.assertEqual(app.plex.downloads, 1)
+            os.remove(os.path.join(self.ipod.music_dir, "Artist", "Album",
+                                   "00 Track.flac"))
+
+    def test_removed_files_are_named_in_the_log_file(self):
+        app = self.build([])
+        path = self.ipod.add_track("Artist", "Album", "a.flac")
+        app._log_path = os.path.join(self.ipod.path, "test.log")
+        app._apply_deletions(([path], []))
+        with open(app._log_path, encoding="utf-8") as fh:
+            self.assertIn("Removed: " + path, fh.read())
+
     def test_nothing_selected_is_a_no_op(self):
         app = self.build([])
         app._do_sync([], [], False)

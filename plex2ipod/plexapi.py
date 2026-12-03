@@ -423,7 +423,15 @@ class PlexClient:
         return tracks
 
     def _parse_track(self, el):
-        part = el.find(".//Part")
+        # A track whose file has gone stays in Plex's trash, and in every
+        # listing and smart playlist, until the trash is emptied. It is
+        # marked rather than dropped: a copy may still be on the iPod.
+        live = None
+        if not el.get("deletedAt"):
+            live = next((m.find(".//Part") for m in el.iter("Media")
+                         if not m.get("deletedAt")
+                         and m.find(".//Part") is not None), None)
+        part = live if live is not None else el.find(".//Part")
         if part is None:
             return None
         part_key = part.get("key")
@@ -453,4 +461,5 @@ class PlexClient:
             "server_path": server_path,
             "container": part.get("container", ""),
             "size": size,
+            "missing": live is None,
         }

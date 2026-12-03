@@ -23,3 +23,7 @@ __pycache__/
 # Your ticked artists, albums, tracks and playlists (saved as you tick).
 selection.json
 selection.json.tmp
+
+# What the app did, kept between runs.
+plex2ipod.log
+plex2ipod.log.old

@@ -1526,6 +1526,16 @@ class LibrarySizeTests(PrecheckFixture, unittest.TestCase):
         self.assertEqual(self.size(self.row("Radiohead")), "20.5 KB")
         self.assertIn("\u25bc", self.app._tree.heading("size", "text"))
 
+    def test_a_track_gone_from_the_server_is_no_unsynced_change(self):
+        # Pyramid is the one track of Amnesiac not on the iPod.
+        album = self.row("Amnesiac", self.row("Radiohead"))
+        pyramid = self.row("Pyramid", album)
+        self.app._tree_data[pyramid]["data"]["missing"] = True
+        self.assertEqual(self.app._library_removals(), [])
+        self.app._toggle_row(album)     # half-ticked: un-ticks it
+        self.app._toggle_row(album)
+        self.assertEqual(self.app._library_additions(), {})
+
     def test_a_failed_read_is_retried_from_the_heading(self):
         self.app._plex_sizes = {}
         self.app._sizes_token = token = object()
