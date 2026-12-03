@@ -60,6 +60,14 @@ class SelectionSizeTests(IPodTestCase):
         self.assertEqual(total, 4000)
         self.assertFalse(pending)
 
+    def test_tracks_gone_from_the_server_cost_nothing(self):
+        app = self.bare_app()
+        seen = set()
+        self.assertEqual(app._track_bytes(make_track(1, missing=True), seen),
+                         0)
+        # Nor do they hide a live track at the same path.
+        self.assertEqual(app._track_bytes(make_track(1), seen), 4096)
+
     def test_an_unchecked_playlist_costs_nothing(self):
         tracks = [make_track(n) for n in range(4)]
         app = self.make_app(tracks, checked=False)

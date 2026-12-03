@@ -21,6 +21,11 @@ tree plus `.m3u` playlists that Rockbox can read.
 - **Sizes in the Library tab** for every artist, album and track. Click the
   **Size** heading to sort by size, biggest first; click again to flip it, or
   **Name** to go back. They are the sizes in Plex, before any shrinking
+- **Songs in Plex's trash are skipped.** A track whose file is gone from the
+  server shows "No file", and is never queued or counted toward the space a
+  sync needs. A copy already on the iPod stays
+- **A log on disk**, `plex2ipod.log` beside `config.json`, records every sync,
+  including each file it removed
 - **Playlists win.** A ticked playlist's songs are always synced and kept, even
   if their artist, album or track is un-ticked in the Library tab
 - **What is on the iPod is always ticked** when you plug it in. Changes you

@@ -118,6 +118,30 @@ class DownloadPartTests(unittest.TestCase):
         self.assertTrue(ok)
 
 
+class TrashedTrackTests(unittest.TestCase):
+    def parse(self, track_attr, *media_attrs):
+        from xml.etree import ElementTree
+        media = "".join(
+            '<Media %s><Part key="/p/%d" size="10" container="flac" '
+            'file="/m/%d.flac"/></Media>' % (attr, n, n)
+            for n, attr in enumerate(media_attrs))
+        return app_module().plexapi.PlexClient("http://x", "t")._parse_track(
+            ElementTree.fromstring("<Track %s>%s</Track>"
+                                   % (track_attr, media)))
+
+    def test_a_live_track_is_not_missing(self):
+        self.assertFalse(self.parse("", "")["missing"])
+
+    def test_a_trashed_track_is_missing(self):
+        self.assertTrue(self.parse('deletedAt="1"', "")["missing"])
+        self.assertTrue(self.parse("", 'deletedAt="1"')["missing"])
+
+    def test_the_copy_that_still_exists_is_used(self):
+        track = self.parse("", 'deletedAt="1"', "")
+        self.assertFalse(track["missing"])
+        self.assertEqual(track["part_key"], "/p/1")
+
+
 class ParseTrackTests(unittest.TestCase):
     def parse(self, file_attr):
         from xml.etree import ElementTree

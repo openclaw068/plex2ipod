@@ -93,6 +93,15 @@ class App:
         self._sync_root_was_mount = False
         self._busy = False
         self._log_history = []
+        # Everything logged is also kept on disk, so a sync can be looked
+        # into after the window has closed. One older file is kept.
+        self._log_path = os.path.join(
+            os.path.dirname(self._selection_store.path), "plex2ipod.log")
+        try:
+            if os.path.getsize(self._log_path) > 5_000_000:
+                os.replace(self._log_path, self._log_path + ".old")
+        except OSError:
+            pass
         self._section_id = None
 
         self._playlist_vars = {}
@@ -2056,7 +2065,8 @@ class App:
             for t in plex.get_all_tracks(section_id):
                 for kind in ("artist", "album"):
                     row = (kind, t.get(kind + "_key"))
-                    sizes[row] = sizes.get(row, 0) + (t.get("size") or 0)
+                    size = 0 if t.get("missing") else t.get("size") or 0
+                    sizes[row] = sizes.get(row, 0) + size
         except (URLError, HTTPError, ElementTree.ParseError, OSError) as e:
             self.root.after(0, self._set_sizes, None, token, e)
             return
@@ -2082,7 +2092,7 @@ class App:
     def _row_size(self, kind, data):
         """Bytes a library row takes up in Plex, or None if not known."""
         if kind == "track":
-            return data.get("size") or None
+            return None if data.get("missing") else data.get("size") or None
         return self._plex_sizes.get((kind, data.get("rating_key")))
 
     def _size_text(self, kind, data):
@@ -2197,7 +2207,9 @@ class App:
             iid = self._tree.insert(
                 parent_iid, "end",
                 text=f" {t['title']}",
-                values=(f"{mins}:{secs:02d}", self._size_text("track", t)),
+                values=("No file" if t.get("missing")
+                        else f"{mins}:{secs:02d}",
+                        self._size_text("track", t)),
                 image=self._check_images[False],
             )
             self._tree_checked[iid] = False
@@ -2421,12 +2433,14 @@ class App:
 
     def _all_on_ipod(self, iid):
         """Whether everything under a row is loaded and already on the iPod,
-        so ticking it adds nothing."""
+        or gone from the server, so ticking it adds nothing."""
         info = self._tree_data.get(iid)
         if not info:
             return False
         if info["type"] == "track":
-            return ipod_rel_path(info["data"]).lower() in self._baseline_paths
+            return (bool(info["data"].get("missing"))
+                    or ipod_rel_path(info["data"]).lower()
+                    in self._baseline_paths)
         if iid not in self._tree_loaded:
             return False
         children = self._tree.get_children(iid)
@@ -2482,7 +2496,8 @@ class App:
             key = info["data"].get("rating_key")
             if (info["type"] == "track" and key
                     and not self._tree_checked.get(iid)
-                    and self._all_on_ipod(iid)):
+                    and ipod_rel_path(info["data"]).lower()
+                    in self._baseline_paths):
                 removed.add(str(key))
         return sorted(removed)
 
@@ -3162,11 +3177,14 @@ class App:
             return None, str(e)
         index = {}
         for t in tracks:
-            index[ipod_rel_path(t).lower()] = t
+            rel = ipod_rel_path(t).lower()
+            if not t.get("missing") or rel not in index:
+                index[rel] = t
         # Where several library tracks share a destination path only one can
         # be indexed, so a repair could pull down the wrong track for that
         # file. Surface it rather than letting it happen quietly.
-        collisions = find_path_collisions(tracks)
+        collisions = find_path_collisions(
+            [t for t in tracks if not t.get("missing")])
         if collisions:
             self.root.after(
                 0, self._log_msg,
@@ -4320,6 +4338,8 @@ class App:
         """Bytes this track would add, or 0 if it is a duplicate, is
         already on the device, or is on the device elsewhere and would be
         moved into place rather than downloaded."""
+        if track.get("missing"):
+            return 0        # no file on the server, so never copied
         rel = ipod_rel_path(track).lower()
         if rel in seen:
             return 0
@@ -4995,7 +5015,8 @@ class App:
         appears on the device and its playlist entry silently plays the
         winner, which is very hard to notice among thousands of tracks.
         """
-        collisions = find_path_collisions(tracks)
+        collisions = find_path_collisions(
+            [t for t in tracks if not t.get("missing")])
         if not collisions:
             return 0
         self.root.after(
@@ -5022,6 +5043,12 @@ class App:
         def key(t):
             return ipod_rel_path(t).lower()
 
+        def add(t):
+            # Plex can list a trashed track beside the live one that
+            # replaced it at the same path; the live one counts.
+            if not t.get("missing") or key(t) not in all_tracks:
+                all_tracks[key(t)] = t
+
         for pid, pl in selected_playlists:
             self.root.after(0, self._log_msg, f"Fetching playlist: {pl['title']}...")
             try:
@@ -5029,13 +5056,13 @@ class App:
                 playlist_tracks[pl["title"]] = tracks
                 selected.extend(tracks)
                 for t in tracks:
-                    all_tracks[key(t)] = t
+                    add(t)
             except (URLError, HTTPError, OSError) as e:
                 self.root.after(0, self._log_msg, f"Error fetching {pl['title']}: {e}")
 
         for t in lib_tracks:
             selected.append(t)
-            all_tracks[key(t)] = t
+            add(t)
 
         if not all_tracks:
             # Un-ticking everything is a valid request: there is nothing to
@@ -5059,6 +5086,15 @@ class App:
                 f"Removed {len(leftovers)} leftover temp file(s) from an "
                 f"interrupted transfer.")
         to_copy, already_exist = self.sync_engine.build_sync_plan(unique_tracks)
+
+        # Asking for these only gets a 404 each.
+        gone = sum(1 for t in to_copy if t.get("missing"))
+        if gone:
+            to_copy = [t for t in to_copy if not t.get("missing")]
+            self.root.after(
+                0, self._log_msg,
+                f"Skipping {gone} track(s) whose file is no longer on the "
+                f"Plex server (they are in Plex's trash).")
 
         # A track missing from its own path may still be on the iPod under
         # another one. Moving it is a rename; downloading it again would
@@ -5476,6 +5512,7 @@ class App:
             try:
                 os.remove(path)
                 removed.append(path)
+                self._log_to_file(f"  Removed: {path}")
             except FileNotFoundError:
                 pass
             except OSError as e:
@@ -5522,7 +5559,19 @@ class App:
 
     # ---- log / progress helpers ----
 
+    def _log_to_file(self, msg):
+        """Add a line to plex2ipod.log only. Safe from any thread."""
+        path = getattr(self, "_log_path", None)
+        if not path:
+            return
+        try:
+            with open(path, "a", encoding="utf-8", errors="replace") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}\n")
+        except OSError:
+            pass
+
     def _log_msg(self, msg):
+        self._log_to_file(msg)
         self._log_history.append(msg)
         # Cap history so it doesn't grow unbounded during long sessions
         if len(self._log_history) > 2000:
